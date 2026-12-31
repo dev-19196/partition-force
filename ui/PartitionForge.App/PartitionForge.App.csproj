@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <RootNamespace>PartitionForge</RootNamespace>
+    <AssemblyName>PartitionForge</AssemblyName>
+    <!-- Đường dẫn Rust core -->
+    <RustCoreDir>$(MSBuildProjectDirectory)\..\..\core</RustCoreDir>
+    <RustCoreDll>$(RustCoreDir)\target\release\pforge_core.dll</RustCoreDll>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
+    <PackageReference Include="Microsoft.Management.Infrastructure" Version="3.0.0" />
+  </ItemGroup>
+
+  <!-- Build Rust core trước (bỏ qua bằng: dotnet build -p:SkipRust=true) -->
+  <Target Name="BuildRustCore" BeforeTargets="BeforeBuild" Condition="'$(SkipRust)' != 'true'">
+    <Exec Command="cargo build --release" WorkingDirectory="$(RustCoreDir)" />
+  </Target>
+
+  <Target Name="CopyRustCore" AfterTargets="Build">
+    <Error Condition="!Exists('$(RustCoreDll)')" Text="Không thấy $(RustCoreDll). Chạy 'cargo build --release' trong thư mục core." />
+    <Copy SourceFiles="$(RustCoreDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

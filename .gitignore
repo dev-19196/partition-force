@@ -1,0 +1,8 @@
+core/target/
+**/bin/
+**/obj/
+.vs/
+*.user
+*.vhd
+*.vhdx
+.toolchain/

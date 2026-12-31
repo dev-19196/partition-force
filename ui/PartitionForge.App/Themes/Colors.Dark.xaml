@@ -1,0 +1,49 @@
+<!-- Bảng màu tối. Colors.Light.xaml và Colors.Dark.xaml phải có cùng bộ khóa; control chỉ tham chiếu qua DynamicResource. -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Nền, đường kẻ, chữ -->
+    <SolidColorBrush x:Key="Bg" Color="#1A2027" />
+    <SolidColorBrush x:Key="Surface" Color="#222A32" />
+    <SolidColorBrush x:Key="SurfaceAlt" Color="#2B343D" />
+    <SolidColorBrush x:Key="Line" Color="#38434E" />
+    <SolidColorBrush x:Key="LineStrong" Color="#71808E" />
+    <SolidColorBrush x:Key="Ink" Color="#E8EDF1" />
+    <SolidColorBrush x:Key="Muted" Color="#A3B0BC" />
+    <SolidColorBrush x:Key="Selected" Color="#2C3E52" />
+    <SolidColorBrush x:Key="Focus" Color="#7FAEE6" />
+    <SolidColorBrush x:Key="Danger" Color="#FF8F85" />
+
+    <!-- Partition dữ liệu: vạch, nền ô, phần đã dùng -->
+    <SolidColorBrush x:Key="Data" Color="#57B992" />
+    <SolidColorBrush x:Key="DataTint" Color="#22382F" />
+    <SolidColorBrush x:Key="DataFill" Color="#2F6150" />
+
+    <!-- Partition Windows / hệ thống -->
+    <SolidColorBrush x:Key="Win" Color="#7FAEE6" />
+    <SolidColorBrush x:Key="WinTint" Color="#23313F" />
+    <SolidColorBrush x:Key="WinFill" Color="#30507A" />
+
+    <!-- Màu cam chỉ mang một nghĩa: thay đổi đang chờ áp dụng -->
+    <SolidColorBrush x:Key="Pending" Color="#F0A84A" />
+    <SolidColorBrush x:Key="PendingTint" Color="#3B2E1C" />
+    <SolidColorBrush x:Key="PendingFill" Color="#6E4C1F" />
+    <SolidColorBrush x:Key="Action" Color="#F0A84A" />
+    <SolidColorBrush x:Key="ActionHover" Color="#F7BC6C" />
+    <SolidColorBrush x:Key="ActionInk" Color="#16202A" />
+
+    <!-- Vùng trống: gạch chéo -->
+    <SolidColorBrush x:Key="FreeLine" Color="#71808E" />
+    <DrawingBrush x:Key="FreeHatch" TileMode="Tile" Viewport="0,0,8,8" ViewportUnits="Absolute"
+                  Viewbox="0,0,8,8" ViewboxUnits="Absolute">
+        <DrawingBrush.Drawing>
+            <DrawingGroup>
+                <GeometryDrawing Brush="#20272E" Geometry="M0,0 H8 V8 H0 Z" />
+                <GeometryDrawing Geometry="M-2,2 L2,-2 M0,8 L8,0 M6,10 L10,6">
+                    <GeometryDrawing.Pen>
+                        <Pen Brush="#3C4854" Thickness="1" />
+                    </GeometryDrawing.Pen>
+                </GeometryDrawing>
+            </DrawingGroup>
+        </DrawingBrush.Drawing>
+    </DrawingBrush>
+</ResourceDictionary>

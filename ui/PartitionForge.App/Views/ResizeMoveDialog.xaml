@@ -1,0 +1,97 @@
+<Window x:Class="PartitionForge.Views.ResizeMoveDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource AppWindow}"
+        Title="Resize / Di chuyển" Width="640" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+    <Window.Resources>
+        <Style TargetType="Thumb" x:Key="EdgeThumb">
+            <Setter Property="Width" Value="10" />
+            <Setter Property="Cursor" Value="SizeWE" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border x:Name="Grip" Background="{DynamicResource Data}" CornerRadius="3">
+                            <Rectangle Width="2" Height="18" Fill="{DynamicResource Surface}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <!-- Mép trái không kéo được khi partition không di chuyển được -->
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Grip" Property="Opacity" Value="0.35" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="Thumb" x:Key="BodyThumb">
+            <Setter Property="Cursor" Value="SizeAll" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border Background="Transparent" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="FieldLabel" TargetType="TextBlock">
+            <Setter Property="Margin" Value="0,0,0,4" />
+        </Style>
+    </Window.Resources>
+
+    <StackPanel Margin="20">
+        <TextBlock x:Name="HeaderText" Style="{StaticResource DialogTitle}" />
+        <TextBlock Text="Kéo hai mép để đổi kích thước, kéo thân để di chuyển. Vùng gạch chéo là khoảng trống liền kề."
+                   Style="{StaticResource Hint}" Margin="0,4,0,12" />
+
+        <Border BorderBrush="{DynamicResource LineStrong}" BorderThickness="1" Background="{DynamicResource FreeHatch}" Height="62"
+                CornerRadius="4">
+            <Canvas x:Name="Track" ClipToBounds="True" SizeChanged="Track_SizeChanged">
+                <Border x:Name="Block" Height="60" Background="{DynamicResource DataFill}" CornerRadius="3">
+                    <TextBlock x:Name="BlockText" FontFamily="{StaticResource NumberFont}" FontSize="16"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                </Border>
+                <Thumb x:Name="BodyThumb" Height="60" Style="{StaticResource BodyThumb}"
+                       DragStarted="Thumb_DragStarted" DragDelta="Body_DragDelta" />
+                <Thumb x:Name="LeftThumb" Height="60" Style="{StaticResource EdgeThumb}"
+                       DragStarted="Thumb_DragStarted" DragDelta="Left_DragDelta" />
+                <Thumb x:Name="RightThumb" Height="60" Style="{StaticResource EdgeThumb}"
+                       DragStarted="Thumb_DragStarted" DragDelta="Right_DragDelta" />
+            </Canvas>
+        </Border>
+
+        <Grid Margin="0,16,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="Trống phía trước (MiB)" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="BeforeBox" AutomationProperties.Name="Trống phía trước (MiB)"
+                         LostFocus="Box_Commit" KeyDown="Box_KeyDown" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="Kích thước (MiB)" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="SizeBox" AutomationProperties.Name="Kích thước (MiB)"
+                         LostFocus="Box_Commit" KeyDown="Box_KeyDown" />
+            </StackPanel>
+            <StackPanel Grid.Column="4">
+                <TextBlock Text="Trống phía sau (MiB)" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="AfterBox" AutomationProperties.Name="Trống phía sau (MiB)"
+                         LostFocus="Box_Commit" KeyDown="Box_KeyDown" />
+            </StackPanel>
+        </Grid>
+
+        <TextBlock x:Name="LimitText" Style="{StaticResource Hint}" Margin="0,8,0,0" />
+        <TextBlock x:Name="PlanText" Margin="0,14,0,0" TextWrapping="Wrap" FontWeight="SemiBold" />
+        <TextBlock x:Name="WarnText" Foreground="{DynamicResource Danger}" Margin="0,6,0,0" TextWrapping="Wrap" />
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button Content="Hủy" MinWidth="84" IsCancel="True" Margin="0,0,8,0" />
+            <Button x:Name="OkButton" Content="Thêm vào hàng đợi" IsDefault="True" Click="Ok_Click" Style="{StaticResource PrimaryButton}" />
+        </StackPanel>
+    </StackPanel>
+</Window>

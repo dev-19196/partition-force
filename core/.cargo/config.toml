@@ -1,0 +1,3 @@
+# Link CRT tĩnh để pforge.exe / pforge_core.dll chạy được trong WinPE (không có VCRUNTIME140.dll)
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

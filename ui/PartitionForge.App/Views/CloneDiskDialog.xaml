@@ -1,0 +1,49 @@
+<Window x:Class="PartitionForge.Views.CloneDiskDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource AppWindow}"
+        Title="Clone disk" Width="660" Height="680" MinWidth="560" MinHeight="600" ResizeMode="CanResizeWithGrip"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+    <DockPanel Margin="20">
+        <TextBlock x:Name="HeaderText" DockPanel.Dock="Top" Style="{StaticResource DialogTitle}" />
+
+        <StackPanel DockPanel.Dock="Bottom">
+            <TextBlock Text="Partition co giãn theo disk đích" FontWeight="SemiBold" Margin="0,14,0,2" />
+            <TextBlock Text="Đích lớn hơn thì mở rộng; đích nhỏ hơn thì thu nhỏ trên nguồn trước khi clone."
+                       Style="{StaticResource Hint}" Margin="0,0,0,6" />
+            <ComboBox x:Name="ExtendBox" DisplayMemberPath="Text" SelectionChanged="Option_Changed" />
+
+            <CheckBox x:Name="KeepIdsBox" Margin="0,14,0,0" IsChecked="True" Checked="Option_Changed" Unchecked="Option_Changed">
+                <TextBlock TextWrapping="Wrap">
+                    Giữ nguyên ID disk và partition: dùng khi thay disk (vd chuyển Windows sang SSD mới).
+                    Xong sẽ tắt máy, tháo disk cũ rồi khởi động từ disk mới.
+                </TextBlock>
+            </CheckBox>
+
+            <TextBlock Text="Bố cục trên disk đích" FontWeight="SemiBold" Margin="0,14,0,6" />
+            <TextBox x:Name="PreviewBox" IsReadOnly="True" FontFamily="{StaticResource LogFont}" FontSize="12" Height="130"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap" />
+            <TextBlock x:Name="WarnText" Foreground="{DynamicResource Danger}" Margin="0,8,0,0" TextWrapping="Wrap" />
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                <Button Content="Hủy" MinWidth="84" IsCancel="True" Margin="0,0,8,0" />
+                <Button x:Name="OkButton" Content="Thêm vào hàng đợi" IsDefault="True" Style="{StaticResource PrimaryButton}"
+                        Click="Ok_Click" IsEnabled="False" />
+            </StackPanel>
+        </StackPanel>
+
+        <DockPanel>
+            <TextBlock DockPanel.Dock="Top" Text="Disk đích (mọi dữ liệu trên disk đích sẽ bị ghi đè)" Margin="0,12,0,6" />
+            <ListBox x:Name="TargetList" Padding="4" SelectionChanged="Option_Changed">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel>
+                            <TextBlock Text="{Binding Header}" FontWeight="SemiBold" />
+                            <TextBlock Text="{Binding FriendlyName}" Style="{StaticResource Hint}" Margin="0,2,0,0" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </DockPanel>
+    </DockPanel>
+</Window>

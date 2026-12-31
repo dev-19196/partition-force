@@ -1,0 +1,471 @@
+<Window x:Class="PartitionForge.Views.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctl="clr-namespace:PartitionForge.Controls"
+        Style="{StaticResource AppWindow}"
+        Title="PartitionForge" Width="1280" Height="800" MinWidth="1024" MinHeight="640"
+        WindowStartupLocation="CenterScreen">
+    <Window.InputBindings>
+        <KeyBinding Key="F5" Command="{Binding RefreshCommand}" />
+    </Window.InputBindings>
+
+    <Window.Resources>
+        <ctl:OneBasedIndexConverter x:Key="OneBased" />
+
+        <!-- Thanh dung lượng mảnh; DataContext có UsedFraction (0..1) -->
+        <ControlTemplate x:Key="UsageBar" TargetType="Control">
+            <Border Height="5" CornerRadius="2" Background="{DynamicResource Line}" ClipToBounds="True">
+                <Rectangle Fill="{DynamicResource LineStrong}" RadiusX="2" RadiusY="2">
+                    <Rectangle.RenderTransform>
+                        <ScaleTransform ScaleX="{Binding UsedFraction, Mode=OneWay}" />
+                    </Rectangle.RenderTransform>
+                </Rectangle>
+            </Border>
+        </ControlTemplate>
+
+        <!-- Ô trên disk map -->
+        <Style x:Key="SegmentItem" TargetType="ListBoxItem">
+            <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRingInside}" />
+            <Setter Property="AutomationProperties.Name" Value="{Binding Title}" />
+            <Setter Property="AutomationProperties.HelpText" Value="{Binding Subtitle}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="Ring" BorderThickness="2" BorderBrush="Transparent" CornerRadius="5" Padding="1"
+                                Background="Transparent">
+                            <Border.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding Subtitle}" />
+                                </StackPanel>
+                            </Border.ToolTip>
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Ring" Property="BorderBrush" Value="{DynamicResource LineStrong}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Ring" Property="BorderBrush" Value="{DynamicResource Ink}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <DataTemplate x:Key="SegmentTemplate">
+            <Border x:Name="Body" CornerRadius="3" Background="{DynamicResource DataTint}" ClipToBounds="True">
+                <Grid>
+                    <!-- Phần đã dùng, tô từ trái sang -->
+                    <Rectangle x:Name="Fill" Fill="{DynamicResource DataFill}" RadiusX="3" RadiusY="3">
+                        <Rectangle.RenderTransform>
+                            <ScaleTransform ScaleX="{Binding UsedFraction, Mode=OneWay}" />
+                        </Rectangle.RenderTransform>
+                    </Rectangle>
+                    <Border x:Name="Bar" Height="5" VerticalAlignment="Top" CornerRadius="3,3,0,0" Background="{DynamicResource Data}" />
+                    <Grid x:Name="Labels" Margin="8,12,4,7">
+                        <StackPanel VerticalAlignment="Top">
+                            <TextBlock x:Name="LetterText" Text="{Binding Letter}" FontFamily="{StaticResource NumberFont}"
+                                       FontSize="22" LineHeight="24" LineStackingStrategy="BlockLineHeight" />
+                            <TextBlock x:Name="CaptionText" Text="{Binding Caption}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <TextBlock Text="{Binding SizeText}" FontFamily="{StaticResource NumberFont}" VerticalAlignment="Bottom"
+                                   TextTrimming="CharacterEllipsis" />
+                    </Grid>
+                </Grid>
+            </Border>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding HasLetter}" Value="False">
+                    <Setter TargetName="LetterText" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="CaptionText" Property="FontWeight" Value="SemiBold" />
+                    <Setter TargetName="CaptionText" Property="FontSize" Value="12" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsProtected}" Value="True">
+                    <Setter TargetName="Body" Property="Background" Value="{DynamicResource WinTint}" />
+                    <Setter TargetName="Fill" Property="Fill" Value="{DynamicResource WinFill}" />
+                    <Setter TargetName="Bar" Property="Background" Value="{DynamicResource Win}" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsUnallocated}" Value="True">
+                    <Setter TargetName="Body" Property="Background" Value="{DynamicResource FreeHatch}" />
+                    <Setter TargetName="Bar" Property="Background" Value="{DynamicResource FreeLine}" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsChanged}" Value="True">
+                    <Setter TargetName="Body" Property="Background" Value="{DynamicResource PendingTint}" />
+                    <Setter TargetName="Fill" Property="Fill" Value="{DynamicResource PendingFill}" />
+                    <Setter TargetName="Bar" Property="Background" Value="{DynamicResource Pending}" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsMinor}" Value="True">
+                    <Setter TargetName="Labels" Property="Visibility" Value="Collapsed" />
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
+
+        <Style x:Key="LegendText" TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+            <Setter Property="Margin" Value="6,0,14,0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="LegendSwatch" TargetType="Border">
+            <Setter Property="Width" Value="12" />
+            <Setter Property="Height" Value="12" />
+            <Setter Property="CornerRadius" Value="2" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+    </Window.Resources>
+
+    <DockPanel>
+        <!-- Menu -->
+        <Menu DockPanel.Dock="Top" Padding="6,3">
+            <MenuItem Header="_Partition">
+                <MenuItem Header="Resize / Di chuyển…" Command="{Binding ResizeMoveCommand}" />
+                <MenuItem Header="Tạo…" Command="{Binding CreateCommand}" />
+                <MenuItem Header="Sao chép…" Command="{Binding CopyCommand}" />
+                <MenuItem Header="Gộp với partition phía sau…" Command="{Binding MergeCommand}" />
+                <Separator />
+                <MenuItem Header="Format…" Command="{Binding FormatCommand}" />
+                <MenuItem Header="Đổi nhãn…" Command="{Binding SetLabelCommand}" />
+                <MenuItem Header="Đổi ký tự ổ…" Command="{Binding ChangeLetterCommand}" />
+                <MenuItem Header="Đặt / bỏ Active (MBR)" Command="{Binding ToggleActiveCommand}" />
+                <MenuItem Header="Ẩn / hiện" Command="{Binding ToggleHiddenCommand}" />
+                <MenuItem Header="Đổi Primary ⇄ Logical (MBR)" Command="{Binding ToggleLogicalCommand}" />
+                <Separator />
+                <MenuItem Header="Xóa" Command="{Binding DeleteCommand}" />
+                <MenuItem Header="Xóa sạch dữ liệu (wipe)…" Command="{Binding WipePartitionCommand}" />
+            </MenuItem>
+            <MenuItem Header="_Disk">
+                <MenuItem Header="Clone disk…" Command="{Binding CloneDiskCommand}" />
+                <MenuItem Header="Đổi MBR ⇄ GPT (giữ dữ liệu)…" Command="{Binding ConvertDiskCommand}" />
+                <Separator />
+                <MenuItem Header="Xóa sạch toàn bộ disk (wipe)…" Command="{Binding WipeDiskCommand}" />
+            </MenuItem>
+            <MenuItem Header="_Công cụ">
+                <MenuItem Header="Kiểm tra bề mặt (bad sector)…" Command="{Binding ScanSurfaceCommand}"
+                          ToolTip="Chọn partition/vùng trống trên disk map, hoặc bỏ chọn để quét cả disk" />
+                <MenuItem Header="Kiểm tra file system (chkdsk)…" Command="{Binding ChkdskCommand}" />
+                <Separator />
+                <MenuItem Header="Làm mới" Command="{Binding RefreshCommand}" InputGestureText="F5" />
+            </MenuItem>
+        </Menu>
+
+        <!-- Banner chế độ PreOS -->
+        <Border DockPanel.Dock="Top" Padding="16,10" Background="{DynamicResource PendingTint}"
+                BorderBrush="{DynamicResource Pending}" BorderThickness="0,1"
+                Visibility="{Binding IsPreOsArmed, Converter={StaticResource BoolToVis}}">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="16,0,0,0">
+                    <Button Content="Hủy PreOS" Command="{Binding CancelPreOsCommand}" Margin="0,0,8,0" />
+                    <Button Style="{StaticResource PrimaryButton}" Content="Khởi động lại ngay" Command="{Binding RebootNowCommand}" />
+                </StackPanel>
+                <TextBlock Text="{Binding PreOsBanner}" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold" />
+            </DockPanel>
+        </Border>
+
+        <!-- Thanh trạng thái: thanh tiến độ chỉ hiện khi đang chạy -->
+        <Border DockPanel.Dock="Bottom" Padding="16,0" Height="34" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Content="Dừng" MinHeight="24" Margin="12,0,0,0" VerticalAlignment="Center"
+                        Command="{Binding CancelToolCommand}"
+                        Visibility="{Binding IsToolRunning, Converter={StaticResource BoolToVis}}" />
+                <ProgressBar DockPanel.Dock="Right" Width="220" VerticalAlignment="Center" Margin="16,0,0,0"
+                             Value="{Binding Progress}" IsIndeterminate="{Binding IsWaiting}"
+                             AutomationProperties.Name="Tiến độ"
+                             Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}" />
+                <TextBlock Text="{Binding Status}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            </DockPanel>
+        </Border>
+
+        <!-- Hàng đợi: cột riêng, đọc từ trên xuống theo thứ tự sẽ chạy -->
+        <Border DockPanel.Dock="Right" Width="276" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}"
+                BorderThickness="1,1,0,0">
+            <DockPanel Margin="16,14,16,16">
+                <TextBlock DockPanel.Dock="Top" Text="Hàng đợi" Style="{StaticResource SectionTitle}" Margin="0,0,0,10" />
+
+                <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="8" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Button Content="Hoàn tác" Tag="&#xE7A7;" Command="{Binding UndoLastCommand}"
+                                ToolTip="Bỏ thao tác cuối trong hàng đợi" />
+                        <Button Grid.Column="2" Content="Bỏ tất cả" Tag="&#xE894;" Command="{Binding ClearQueueCommand}"
+                                ToolTip="Bỏ mọi thao tác đang chờ. Dữ liệu trên disk không bị ảnh hưởng." />
+                    </Grid>
+                    <Button Style="{StaticResource PrimaryButton}" MinHeight="40" Command="{Binding ApplyCommand}">
+                        <TextBlock>
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Text" Value="{Binding Queue.Count, StringFormat='Áp dụng {0} thao tác'}" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Queue.Count}" Value="0">
+                                            <Setter Property="Text" Value="Áp dụng" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Button>
+                </StackPanel>
+
+                <Grid>
+                    <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource Muted}" LineHeight="20"
+                               Text="Chọn một ô trên bản đồ rồi chọn thao tác. Các thao tác xếp ở đây để bạn xem trước; disk chưa bị ghi gì cho tới khi bấm Áp dụng.">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Queue.Count}" Value="0">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+
+                    <ListBox x:Name="QueueList" ItemsSource="{Binding Queue}" BorderThickness="0" Background="Transparent"
+                             AlternationCount="1000" AutomationProperties.Name="Hàng đợi thao tác">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource PlainItem}">
+                                <Setter Property="Padding" Value="0,8" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.Style>
+                            <Style TargetType="ListBox" BasedOn="{StaticResource {x:Type ListBox}}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Queue.Count}" Value="0">
+                                        <Setter Property="Visibility" Value="Collapsed" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ListBox.Style>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Left" Width="24" FontFamily="{StaticResource NumberFont}" FontSize="15"
+                                               Foreground="{DynamicResource Pending}"
+                                               Text="{Binding (ItemsControl.AlternationIndex), Converter={StaticResource OneBased},
+                                                      RelativeSource={RelativeSource AncestorType=ListBoxItem}}" />
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}" MinHeight="24" Width="28" Padding="0"
+                                            VerticalAlignment="Top" Margin="6,-3,0,0"
+                                            Command="{Binding DataContext.RemoveOperationCommand, ElementName=QueueList}"
+                                            CommandParameter="{Binding}" ToolTip="Bỏ thao tác này" AutomationProperties.Name="Bỏ thao tác này">
+                                        <TextBlock Text="&#xE711;" FontFamily="{StaticResource IconFont}" FontSize="11" />
+                                    </Button>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Title}" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="RawNote" Text="Ghi sector trực tiếp, không hoàn tác được sau khi chạy"
+                                                   Style="{StaticResource Hint}" Margin="0,2,0,0" Visibility="Collapsed" />
+                                        <TextBlock x:Name="PreOsNote" Text="Chạy trong WinPE sau khi khởi động lại"
+                                                   Style="{StaticResource Hint}" Margin="0,2,0,0" Visibility="Collapsed" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding IsRawWrite}" Value="True">
+                                        <Setter TargetName="RawNote" Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding RequiresPreOS}" Value="True">
+                                        <Setter TargetName="PreOsNote" Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </DockPanel>
+        </Border>
+
+        <!-- Danh sách disk -->
+        <ListBox DockPanel.Dock="Left" Width="204" ItemsSource="{Binding Disks}" SelectedItem="{Binding SelectedDisk}"
+                 Background="Transparent" BorderThickness="0" Padding="10,8,6,8" AutomationProperties.Name="Danh sách disk">
+            <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                    <Setter Property="AutomationProperties.Name" Value="{Binding Header}" />
+                    <Setter Property="Margin" Value="0,0,0,4" />
+                </Style>
+            </ListBox.ItemContainerStyle>
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <StackPanel>
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Right" Text="Windows" Foreground="{DynamicResource Win}" FontSize="12"
+                                       VerticalAlignment="Center"
+                                       Visibility="{Binding IsProtected, Converter={StaticResource BoolToVis}}" />
+                            <TextBlock Text="{Binding Name}" FontFamily="{StaticResource NumberFont}" FontSize="16" />
+                        </DockPanel>
+                        <TextBlock Text="{Binding FriendlyName}" Style="{StaticResource Hint}" TextWrapping="NoWrap"
+                                   TextTrimming="CharacterEllipsis" />
+                        <Control Template="{StaticResource UsageBar}" Focusable="False" Margin="0,7,0,5" />
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding StyleText}" Style="{StaticResource Hint}" />
+                            <TextBlock Text="{Binding SizeText}" Style="{StaticResource Hint}" />
+                        </DockPanel>
+                    </StackPanel>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+
+        <Grid Margin="10,10,16,12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="118" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="3*" MinHeight="96" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" MinHeight="60" />
+            </Grid.RowDefinitions>
+
+            <!-- Disk đang chọn -->
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button Style="{StaticResource GhostButton}" Content="Clone disk" Tag="&#xEDA2;" Command="{Binding CloneDiskCommand}"
+                            ToolTip="Sao chép cả disk đang chọn sang disk khác (vd chuyển Windows sang SSD)" />
+                    <Button Style="{StaticResource GhostButton}" Content="Đổi MBR / GPT" Tag="&#xE8AB;" Command="{Binding ConvertDiskCommand}"
+                            ToolTip="Đổi kiểu bảng phân vùng của disk đang chọn, giữ nguyên dữ liệu" />
+                    <Button Style="{StaticResource GhostButton}" Content="Làm mới" Tag="&#xE72C;" Command="{Binding RefreshCommand}"
+                            ToolTip="Đọc lại danh sách disk (F5)" />
+                </StackPanel>
+                <TextBlock Text="{Binding SelectedDisk.Name}" FontFamily="{StaticResource NumberFont}" FontSize="26"
+                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            </DockPanel>
+
+            <!-- Đang xem bố cục nào + chú giải -->
+            <DockPanel Grid.Row="1" Margin="0,8,0,6">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Border Style="{StaticResource LegendSwatch}" Background="{DynamicResource Win}" />
+                    <TextBlock Text="Windows" Style="{StaticResource LegendText}" />
+                    <Border Style="{StaticResource LegendSwatch}" Background="{DynamicResource Data}" />
+                    <TextBlock Text="Dữ liệu" Style="{StaticResource LegendText}" />
+                    <Border Style="{StaticResource LegendSwatch}" Background="{DynamicResource FreeHatch}"
+                            BorderBrush="{DynamicResource FreeLine}" BorderThickness="1" />
+                    <TextBlock Text="Trống" Style="{StaticResource LegendText}" />
+                    <Border Style="{StaticResource LegendSwatch}" Background="{DynamicResource Pending}" />
+                    <TextBlock Text="✱ Sắp thay đổi" Style="{StaticResource LegendText}" Margin="6,0,0,0" />
+                </StackPanel>
+                <TextBlock TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Text" Value="Bố cục hiện tại" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsPreview}" Value="True">
+                                    <Setter Property="Text" Value="Bố cục sau khi áp dụng" />
+                                    <Setter Property="Foreground" Value="{DynamicResource Pending}" />
+                                    <Setter Property="FontWeight" Value="SemiBold" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </DockPanel>
+
+            <!-- Disk map -->
+            <ListBox Grid.Row="2" ItemsSource="{Binding Segments}" SelectedItem="{Binding SelectedSegment}"
+                     ItemContainerStyle="{StaticResource SegmentItem}" ItemTemplate="{StaticResource SegmentTemplate}"
+                     ScrollViewer.VerticalScrollBarVisibility="Disabled" Padding="3"
+                     AutomationProperties.Name="Bản đồ disk"
+                     MouseDoubleClick="DiskMap_MouseDoubleClick">
+                <ListBox.ContextMenu>
+                    <ContextMenu>
+                        <MenuItem Header="Resize / Di chuyển…" Command="{Binding ResizeMoveCommand}" />
+                        <MenuItem Header="Tạo…" Command="{Binding CreateCommand}" />
+                        <MenuItem Header="Sao chép…" Command="{Binding CopyCommand}" />
+                        <MenuItem Header="Gộp với partition phía sau…" Command="{Binding MergeCommand}" />
+                        <Separator />
+                        <MenuItem Header="Format…" Command="{Binding FormatCommand}" />
+                        <MenuItem Header="Đổi nhãn…" Command="{Binding SetLabelCommand}" />
+                        <MenuItem Header="Đổi ký tự ổ…" Command="{Binding ChangeLetterCommand}" />
+                        <MenuItem Header="Đặt / bỏ Active (MBR)" Command="{Binding ToggleActiveCommand}" />
+                        <MenuItem Header="Ẩn / hiện" Command="{Binding ToggleHiddenCommand}" />
+                        <MenuItem Header="Đổi Primary ⇄ Logical (MBR)" Command="{Binding ToggleLogicalCommand}" />
+                        <Separator />
+                        <MenuItem Header="Kiểm tra bề mặt…" Command="{Binding ScanSurfaceCommand}" />
+                        <MenuItem Header="Kiểm tra file system (chkdsk)…" Command="{Binding ChkdskCommand}" />
+                        <Separator />
+                        <MenuItem Header="Xóa" Command="{Binding DeleteCommand}" />
+                        <MenuItem Header="Xóa sạch dữ liệu (wipe)…" Command="{Binding WipePartitionCommand}" />
+                    </ContextMenu>
+                </ListBox.ContextMenu>
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <ctl:ProportionalPanel MinItemWidth="88" MinorItemWidth="20" />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+            </ListBox>
+
+            <!-- Ô đang chọn và thao tác trên ô đó -->
+            <StackPanel Grid.Row="3" Margin="0,12,0,12">
+                <Grid Height="22">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="{Binding SelectedSegment.Title}" FontWeight="SemiBold" FontSize="14" />
+                        <TextBlock Text="{Binding SelectedSegment.Subtitle}" Foreground="{DynamicResource Muted}"
+                                   Margin="10,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Text="Chưa chọn partition. Bấm một ô trên bản đồ hoặc một dòng trong bảng."
+                               Foreground="{DynamicResource Muted}">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding SelectedSegment}" Value="{x:Null}">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </Grid>
+                <DockPanel Margin="0,8,0,0" LastChildFill="False">
+                    <Button Content="Resize / Di chuyển" Tag="&#xE740;" Command="{Binding ResizeMoveCommand}" Margin="0,0,8,0"
+                            ToolTip="Đổi kích thước, mở rộng/thu nhỏ cả hai phía, di chuyển partition" />
+                    <Button Content="Tạo" Tag="&#xE710;" Command="{Binding CreateCommand}" Margin="0,0,8,0"
+                            ToolTip="Tạo partition mới trong vùng trống đang chọn" />
+                    <Button Content="Sao chép" Tag="&#xE8C8;" Command="{Binding CopyCommand}" Margin="0,0,8,0"
+                            ToolTip="Sao chép partition sang vùng trống trên cùng disk hoặc disk khác" />
+                    <Button Content="Format" Tag="&#xE75C;" Command="{Binding FormatCommand}"
+                            ToolTip="Định dạng lại partition, xóa toàn bộ dữ liệu trên đó" />
+                    <Button DockPanel.Dock="Right" Style="{StaticResource DangerButton}" Content="Xóa" Tag="&#xE74D;"
+                            Command="{Binding DeleteCommand}" ToolTip="Xóa partition và dữ liệu trên đó" />
+                </DockPanel>
+            </StackPanel>
+
+            <!-- Chi tiết partition (bố cục thật trên disk) -->
+            <DataGrid Grid.Row="4" ItemsSource="{Binding SelectedDisk.Partitions}" SelectedItem="{Binding SelectedRow}"
+                      AutomationProperties.Name="Chi tiết partition">
+                <DataGrid.RowStyle>
+                    <Style TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+                        <Setter Property="AutomationProperties.Name" Value="{Binding Display}" />
+                    </Style>
+                </DataGrid.RowStyle>
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Số" Binding="{Binding PartitionNumber}" Width="44" MinWidth="40" ElementStyle="{StaticResource CellText}" />
+                    <DataGridTextColumn Header="Ổ" Binding="{Binding Letter}" Width="44" MinWidth="40" ElementStyle="{StaticResource CellText}" />
+                    <DataGridTextColumn Header="Nhãn" Binding="{Binding Label}" Width="*" MinWidth="80" ElementStyle="{StaticResource CellText}" />
+                    <DataGridTextColumn Header="Định dạng" Binding="{Binding FileSystem}" Width="84" MinWidth="84" ElementStyle="{StaticResource CellText}" />
+                    <DataGridTextColumn Header="Bắt đầu" Binding="{Binding OffsetText}" Width="108" MinWidth="94"
+                                        HeaderStyle="{StaticResource NumberHeader}" ElementStyle="{StaticResource CellNumber}" />
+                    <DataGridTextColumn Header="Dung lượng" Binding="{Binding SizeText}" Width="96" MinWidth="86"
+                                        HeaderStyle="{StaticResource NumberHeader}" ElementStyle="{StaticResource CellNumber}" />
+                    <DataGridTemplateColumn Header="Đã dùng" Width="152" MinWidth="116" SortMemberPath="UsedBytes" HeaderStyle="{StaticResource NumberHeader}">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Width="74" TextAlignment="Right" Text="{Binding UsedText}" />
+                                    <Control Template="{StaticResource UsageBar}" Focusable="False" VerticalAlignment="Center" />
+                                </DockPanel>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTextColumn Header="Thuộc tính" Binding="{Binding Flags}" Width="110" MinWidth="100" ElementStyle="{StaticResource CellText}" />
+                </DataGrid.Columns>
+            </DataGrid>
+
+            <TextBlock Grid.Row="5" Text="Nhật ký" Style="{StaticResource SectionTitle}" Margin="0,12,0,6" />
+            <ListBox Grid.Row="6" ItemsSource="{Binding Log}" ItemContainerStyle="{StaticResource PlainItem}" Padding="10,6"
+                     FontFamily="{StaticResource LogFont}" FontSize="12" AutomationProperties.Name="Nhật ký" />
+        </Grid>
+    </DockPanel>
+</Window>
