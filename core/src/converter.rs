@@ -2,8 +2,8 @@
 //!
 //! Sector 0 là điểm chuyển kiểu bảng:
 //! - MBR → GPT: backup GPT, primary GPT ghi trước; protective MBR (sector 0) ghi CUỐI CÙNG.
-//! - GPT → MBR: MBR mới ghi vào sector 0 trước, SAU ĐÓ mới xóa hai header GPT cũ (chỉ là dọn dẹp:
-//!   mất điện ở giữa → disk đã là MBR hợp lệ, còn sót header GPT không được tham chiếu).
+//! - GPT → MBR: MBR mới ghi vào sector 0 trước, SAU ĐÓ mới xóa hai bản GPT cũ (header và mảng entry). Phải xóa cả mảng
+//!   entry: còn sót thì Windows đọc được partition nhưng không nhận volume nào trên disk.
 //! Mất điện trước khi ghi sector 0 → disk vẫn là kiểu cũ, hợp lệ.
 //! Không xử lý khởi động: chỉ dùng cho disk dữ liệu.
 
@@ -19,6 +19,7 @@ pub fn convert_disk(dev: &dyn BlockDevice, to: PartitionStyle, new_disk_id: &str
     if layout.style == to {
         return invalid(format!("disk đã là {to:?}"));
     }
+    let _locks = dev.lock_volumes(&[(0, dev.size())], true)?;
     let mut parts = layout.partitions.clone();
     parts.sort_by_key(|p| p.offset);
 
@@ -72,17 +73,10 @@ pub fn convert_disk(dev: &dyn BlockDevice, to: PartitionStyle, new_disk_id: &str
                 })
                 .collect::<Result<Vec<_>>>()?;
 
+            let old = table::gpt_areas(dev)?;
             table::write_new_mbr(dev, &[0u8; 440], sig, &entries)?;
-
-            // Xóa chữ ký GPT cũ (primary + backup header) để công cụ khác không nhận nhầm
-            let total = dev.size() / ss;
-            for lba in [1, total - 1] {
-                let mut sec = vec![0u8; ss as usize];
-                dev.read_at(lba * ss, &mut sec)?;
-                if &sec[0..8] == b"EFI PART" {
-                    sec.fill(0);
-                    dev.write_at(lba * ss, &sec)?;
-                }
+            for (offset, len) in old {
+                dev.write_at(offset, &vec![0u8; len as usize])?;
             }
             dev.flush()?;
         }

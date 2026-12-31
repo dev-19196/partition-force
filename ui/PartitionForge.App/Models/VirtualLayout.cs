@@ -34,6 +34,9 @@ public sealed class VirtualPartition
     /// <summary>MBR: nằm trong extended partition.</summary>
     public bool IsLogical { get; set; }
 
+    /// <summary>Logical: số byte ngay trước partition phải chừa ra vì EBR của nó nằm ở đó.</summary>
+    public ulong EbrGap { get; set; }
+
     /// <summary>Microsoft Reserved Partition (không chứa dữ liệu).</summary>
     public bool IsMsr => string.Equals(GptType?.Trim('{', '}'), "E3C9E316-0B5C-4DB8-817D-F92DF00215AE",
         StringComparison.OrdinalIgnoreCase);
@@ -100,6 +103,9 @@ public sealed class VirtualDisk
 
     public ulong UsableStart => Bytes.MiB;
 
+    /// <summary>Windows đặt EBR cách dữ liệu 1 MiB (64 KB trên disk nhỏ); khi dời, core không đặt xa hơn mức này.</summary>
+    public const ulong MaxEbrGap = Bytes.MiB;
+
     public ulong UsableEnd => Disk.Style == DiskPartitionStyle.Gpt
         ? Disk.Size - Bytes.MiB
         : Math.Min(Disk.Size, (ulong)uint.MaxValue * Math.Max(Disk.LogicalSectorSize, 512u));
@@ -117,6 +123,18 @@ public sealed class VirtualDisk
             v.IsLogical = ext.Any(e => p.Offset >= e.Offset && p.End <= e.End);
             return v;
         }).ToList();
+        foreach (var p in parts.Where(p => p.IsLogical))
+        {
+            if (disk.EbrOffsets.TryGetValue(p.Offset, out ulong ebr) && ebr < p.Offset)
+            {
+                p.EbrGap = p.Offset - ebr;
+                continue;
+            }
+            // Không đọc được: EBR chắc chắn nằm trong khe trống ngay trước partition
+            ulong before = parts.Select(o => o.End).Concat(ext.Select(e => e.Offset)).Where(end => end <= p.Offset)
+                .DefaultIfEmpty(0UL).Max();
+            p.EbrGap = Math.Min(p.Offset - before, MaxEbrGap);
+        }
         return new VirtualDisk(disk, parts, ext);
     }
 
@@ -133,20 +151,23 @@ public sealed class VirtualDisk
     private (ulong Lo, ulong Hi)? ExtendedContaining(ulong offset) =>
         Extended.Cast<(ulong Lo, ulong Hi)?>().FirstOrDefault(e => offset >= e!.Value.Lo && offset < e.Value.Hi);
 
-    /// <summary>Khoảng trống liền kề bao quanh p: [lo, hi). Logical bị giới hạn trong extended; primary không vào extended.</summary>
+    /// <summary>
+    /// Khoảng trống liền kề bao quanh p: [lo, hi). Primary không vào extended. Logical: sang trái được tới sát partition trước
+    /// (extended tự nới, chừa chỗ cho EBR), sang phải tới cuối extended (Windows không mở rộng logical ra ngoài đó).
+    /// </summary>
     public (ulong Lo, ulong Hi) FreeAround(VirtualPartition p)
     {
+        if (p.IsLogical)
+        {
+            var others = Partitions.Where(x => !ReferenceEquals(x, p)).ToList();
+            ulong prev = others.Where(x => x.End <= p.Offset).Select(x => x.End).DefaultIfEmpty(UsableStart).Max();
+            ulong next = others.Where(x => x.Offset >= p.End).Select(x => x.Offset - x.EbrGap).DefaultIfEmpty(UsableEnd).Min();
+            ulong extEnd = ExtendedContaining(p.Offset)?.Hi ?? p.End;
+            return (Math.Min(prev + SectorSize, p.Offset), Math.Max(p.End, Math.Min(next, extEnd)));
+        }
         var obstacles = Partitions.Where(x => !ReferenceEquals(x, p)).Select(x => (Lo: x.Offset, Hi: x.End)).ToList();
         ulong start = UsableStart, end = UsableEnd;
-        if (p.IsLogical && ExtendedContaining(p.Offset) is { } e)
-        {
-            start = e.Lo + SectorSize; // chừa EBR
-            end = e.Hi;
-        }
-        else
-        {
-            obstacles.AddRange(Extended);
-        }
+        obstacles.AddRange(Extended);
         ulong lo = obstacles.Where(x => x.Hi <= p.Offset).Select(x => x.Hi).DefaultIfEmpty(start).Max();
         ulong hi = obstacles.Where(x => x.Lo >= p.End).Select(x => x.Lo).DefaultIfEmpty(end).Min();
         return (Math.Max(lo, start), Math.Min(hi, end));
@@ -174,6 +195,48 @@ public sealed class VirtualDisk
             throw new InvalidOperationException("Partition logical phải nằm trọn trong vùng extended.");
         if (!insideExtended && touches)
             throw new InvalidOperationException("Vùng chọn chạm vùng extended (MBR) — dùng vùng trống bên trong extended hoặc ngoài hẳn.");
+    }
+
+    /// <summary>Dời logical tới vị trí mới và cập nhật vùng extended như core sẽ làm. Ném lỗi nếu không hợp lệ.</summary>
+    public void MoveLogical(VirtualPartition p, ulong newOffset)
+    {
+        ulong end = newOffset + p.Size;
+        if (newOffset < UsableStart + SectorSize || end > UsableEnd)
+            throw new InvalidOperationException("Vị trí mới nằm ngoài vùng dùng được của disk.");
+        var others = Partitions.Where(o => !ReferenceEquals(o, p)).ToList();
+        if (others.FirstOrDefault(o => newOffset < o.End && o.Offset < end) is { } hit)
+            throw new InvalidOperationException($"Vùng chọn chồng lên {hit.Display}.");
+        if (others.Any(o => o.End <= newOffset && newOffset - o.End < SectorSize))
+            throw new InvalidOperationException("Partition logical cần ít nhất 1 sector trống ngay trước nó (cho EBR).");
+        if (others.FirstOrDefault(o => o.IsLogical && o.Offset >= end && o.Offset - end < o.EbrGap) is { } next)
+            throw new InvalidOperationException(
+                $"Phải chừa {Bytes.Format(next.EbrGap)} trống ngay trước {next.Display} (chỗ của EBR).");
+
+        ulong oldEnd = ExtendedContaining(p.Offset)?.Hi ?? 0;
+        // Như core: giữ khe EBR cũ, không đủ chỗ thì đặt EBR sát ngay trước partition
+        ulong before = others.Where(o => o.End <= newOffset).Select(o => o.End).DefaultIfEmpty(0UL).Max();
+        ulong wanted = Math.Min(p.EbrGap, MaxEbrGap);
+        ulong gap = newOffset - before >= wanted ? wanted : SectorSize;
+        var logical = others.Where(o => o.IsLogical).Select(o => (Lo: o.Offset - o.EbrGap, Hi: o.End))
+            .Append((Lo: newOffset - gap, Hi: end)).ToList();
+        SetExtended(logical.Min(l => l.Lo), logical.Max(l => l.Hi), oldEnd, others.Where(o => !o.IsLogical).ToList());
+        p.Offset = newOffset;
+        p.EbrGap = gap;
+    }
+
+    /// <summary>
+    /// Extended = [<paramref name="lo"/> (EBR đầu tiên), <paramref name="last"/> (cuối logical cuối)), giữ phần trống cuối tới
+    /// <paramref name="keepEnd"/> nếu không vướng primary.
+    /// </summary>
+    public void SetExtended(ulong lo, ulong last, ulong keepEnd, IReadOnlyCollection<VirtualPartition> primaries)
+    {
+        bool Blocked(ulong hi) => primaries.Any(o => o.Offset < hi && lo < o.End);
+        ulong end = Math.Max(keepEnd, last);
+        if (Blocked(end)) end = last;
+        if (Blocked(end))
+            throw new InvalidOperationException("Các partition logical phải nằm liền một khối, không có partition primary xen giữa.");
+        Extended.Clear();
+        Extended.Add((lo, end));
     }
 
     /// <summary>Tính lại vùng extended từ các partition logical (sau khi đổi Primary ⇄ Logical).</summary>

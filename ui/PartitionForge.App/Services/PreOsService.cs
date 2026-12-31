@@ -85,6 +85,7 @@ public sealed partial class PreOsService
             Directory.CreateDirectory(peDir);
             File.Copy(Path.Combine(BuiltPeDir, "boot.wim"), Path.Combine(peDir, "boot.wim"), overwrite: true);
             File.Copy(Path.Combine(BuiltPeDir, "boot.sdi"), Path.Combine(peDir, "boot.sdi"), overwrite: true);
+            Durable.FlushVolume(wimVolume); // mục khởi động mặc định sắp trỏ vào đây
         }
 
         bool uefi = IsUefi();
@@ -92,8 +93,9 @@ public sealed partial class PreOsService
         string? device = null, entry = null;
         try
         {
-            // 2) device object cho ramdisk (không dùng {ramdiskoptions} chung để khỏi đụng công cụ khác)
-            device = FirstGuid(Bcd("/create /d \"PartitionForge ramdisk\" /device"));
+            // 2) device object cho ramdisk (không dùng {ramdiskoptions} chung để khỏi đụng công cụ khác).
+            //    Menu khởi động hiện tên của object này chứ không phải tên mục osloader → đặt giống nhau
+            device = FirstGuid(Bcd("/create /d \"PartitionForge PreOS\" /device"));
             Bcd($"/set {device} ramdisksdidevice partition={wimVolume}:");
             Bcd($@"/set {device} ramdisksdipath \PartitionForge\pe\boot.sdi");
 
@@ -113,7 +115,7 @@ public sealed partial class PreOsService
                 new PlanBcd(entry, device, previousDefault), steps, shutdownAtEnd);
             Directory.CreateDirectory(PreOsDir);
             File.Delete(ResultPath);
-            File.WriteAllText(PlanPath, JsonSerializer.Serialize(plan, Json), new UTF8Encoding(true));
+            Durable.WriteAllText(PlanPath, JsonSerializer.Serialize(plan, Json), new UTF8Encoding(true));
 
             // 5) cuối cùng mới đặt mặc định
             Bcd($"/default {entry}");

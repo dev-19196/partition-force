@@ -40,6 +40,9 @@ public sealed class ConvertDiskOperation(DiskInfo disk, DiskPartitionStyle to, s
             var bad = layout.Partitions.FirstOrDefault(p => p.Offset < head || p.End > disk.Size - tail);
             Require(bad is null,
                 $"{bad?.Display} chồng vùng cấu trúc GPT: cần {head / 1024} KiB trống ở đầu và {tail / 1024} KiB ở cuối disk.");
+            // GPT không có extended: các logical thành partition bình thường
+            layout.Extended.Clear();
+            foreach (var p in layout.Partitions) (p.IsLogical, p.EbrGap) = (false, 0);
         }
         else
         {
@@ -63,54 +66,21 @@ public sealed class ConvertDiskOperation(DiskInfo disk, DiskPartitionStyle to, s
     {
         var before = ctx.Storage.GetPartitions(disk.Number);
         Require(before.All(p => !p.IsBoot && !p.IsSystem), "Disk có partition hệ thống/boot.");
-        var letters = before.Where(p => p.DriveLetter is not null).ToDictionary(p => p.Offset, p => p.DriveLetter!.Value);
 
-        // Offline các volume để Windows không giữ cache bảng cũ trong lúc đổi
-        var offlined = before.Where(p => !p.IsOffline && p.FileSystem is not null).ToList();
-        foreach (var p in offlined) ctx.Storage.SetOffline(disk.Number, p.PartitionNumber, offline: true);
-
+        // Đổi kiểu bảng làm Windows coi mọi partition là volume mới → giữ lại ký tự ổ để trả về (tìm theo offset)
+        var letters = new List<DetachedPaths>();
         try
         {
+            foreach (var p in before.Where(p => !p.IsOffline && p.FileSystem is not null))
+                letters.Add(DetachedPaths.Take(ctx, disk.Number, p));
             var layout = ctx.Core.ConvertDisk(disk.DevicePath, to.ToString().ToLowerInvariant(), newDiskId);
             ctx.Log($"Disk {disk.Number} giờ là {StyleText} ({layout.Partitions.Count} partition, ID {layout.DiskId})");
             progress.Report(0.7);
         }
-        catch
+        finally
         {
-            foreach (var p in offlined) TryOnline(ctx, p.Offset);
-            throw;
-        }
-
-        // Partition number đổi sau khi Windows đọc lại bảng → tìm theo offset; trả lại ký tự ổ cũ
-        foreach (var p in offlined)
-        {
-            MovePartitionOperation.BringOnline(ctx, disk.Number, p.Offset);
-        }
-        foreach (var (offset, letter) in letters)
-        {
-            var now = ctx.Storage.GetPartitions(disk.Number).FirstOrDefault(x => x.Offset == offset);
-            if (now is null || now.DriveLetter is not null) continue;
-            try
-            {
-                ctx.Storage.AssignLetter(disk.Number, now.PartitionNumber, letter);
-            }
-            catch (Exception ex)
-            {
-                ctx.Log($"Không gán lại được {letter}: — {ex.Message}");
-            }
+            foreach (var l in letters) l.Release();
         }
         progress.Report(1);
-    }
-
-    private void TryOnline(OperationContext ctx, ulong offset)
-    {
-        try
-        {
-            MovePartitionOperation.BringOnline(ctx, disk.Number, offset);
-        }
-        catch (Exception ex)
-        {
-            ctx.Log($"Online lại partition @{offset / Bytes.MiB} MiB lỗi: {ex.Message}");
-        }
     }
 }

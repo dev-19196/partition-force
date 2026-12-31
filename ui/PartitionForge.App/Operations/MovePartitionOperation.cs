@@ -1,12 +1,12 @@
-using System.IO;
 using PartitionForge.Models;
 
 namespace PartitionForge.Operations;
 
 /// <summary>
 /// Di chuyển partition (giữ kích thước) bằng Rust core, ghi sector trực tiếp + journal.
-/// - Partition thường (kể cả trên disk hệ thống): chạy ngay trong Windows: Offline → copy → sửa bảng → Online.
+/// - Partition thường (kể cả trên disk hệ thống): chạy ngay trong Windows: core khóa volume → copy → sửa bảng → mở khóa.
 /// - Partition Windows đang chạy (C:): chỉ chạy ở chế độ PreOS (WinPE), xem PreOsService.
+/// - Partition logical (MBR): core chuyển cả EBR, vùng extended tự co giãn theo.
 /// </summary>
 public sealed class MovePartitionOperation(DiskInfo disk, ulong offset, string display, ulong newOffset, bool isBootPartition)
     : PendingOperation
@@ -21,18 +21,21 @@ public sealed class MovePartitionOperation(DiskInfo disk, ulong offset, string d
     public override string Title =>
         $"Di chuyển {display} (Disk {disk.Number}): {At(offset)} → {At(newOffset)}{(isBootPartition ? " [PreOS]" : "")}";
 
-    public static string JournalPath(OperationContext ctx, uint diskNumber) =>
-        Path.Combine(ctx.JournalDirectory, $"move-disk{diskNumber}.json");
+    /// <summary>Vì sao partition hệ thống không di chuyển được.</summary>
+    public static string SystemReason(VirtualPartition p) => p.IsBoot
+        ? "Ổ Windows này chứa luôn file khởi động (disk MBR không có System Reserved riêng). Mất điện giữa chừng thì máy " +
+          "không còn gì để khởi động vào WinPE mà chạy tiếp."
+        : "Không di chuyển partition EFI / System Reserved.";
 
     public override void Project(VirtualDisk layout)
     {
         Require(!disk.IsReadOnly, "Disk read-only.");
         var p = layout.Find(offset);
-        Require(!p.IsSystem, "Không di chuyển partition EFI / System Reserved.");
-        Require(!p.IsLogical, "Chưa hỗ trợ di chuyển partition logical — đổi sang primary trước.");
+        Require(!p.IsSystem, SystemReason(p));
         Require(newOffset % Bytes.MiB == 0, "Vị trí mới phải căn 1 MiB.");
         Require(newOffset != p.Offset, "Vị trí mới trùng vị trí hiện tại.");
-        layout.EnsureFree(newOffset, p.Size, except: p);
+        if (p.IsLogical) layout.MoveLogical(p, newOffset);
+        else layout.EnsureFree(newOffset, p.Size, except: p);
         _size = p.Size;
         Affected = new AffectedRange(disk.Number, Math.Min(offset, newOffset), Math.Max(offset, newOffset) + p.Size);
         p.Offset = newOffset;
@@ -52,16 +55,8 @@ public sealed class MovePartitionOperation(DiskInfo disk, ulong offset, string d
                    ?? throw new InvalidOperationException($"Không thấy {display} tại {At(offset)} trên disk thật.");
         Require(!real.IsProtected, "Không di chuyển partition hệ thống/boot khi Windows đang chạy.");
 
-        // Journal phải nằm ngoài vùng bị ghi đè (disk khác, hoặc partition khác không chồng vùng di chuyển)
         ulong lo = Math.Min(offset, newOffset), hi = Math.Max(offset, newOffset) + real.Size;
-        string root = Path.GetPathRoot(Path.GetFullPath(ctx.JournalDirectory)) ?? "";
-        char journalLetter = root.Length > 0 ? char.ToUpperInvariant(root[0]) : '\0';
-        var journalPart = current.FirstOrDefault(x => x.DriveLetter is { } l && char.ToUpperInvariant(l) == journalLetter);
-        Require(journalPart is null || journalPart.End <= lo || journalPart.Offset >= hi,
-            $"Thư mục journal ({root}) nằm trong vùng bị di chuyển.");
-
-        string journal = JournalPath(ctx, DiskNumber);
-        Require(!File.Exists(journal), "Disk này còn thao tác dở dang, hãy resume trước.");
+        string journal = Journals.Prepare(ctx, "move", DiskNumber, current, lo, hi);
 
         var layout = ctx.Core.ReadLayout(disk.DevicePath);
         var entry = layout.Partitions.FirstOrDefault(x => x.Offset == real.Offset && x.Length == real.Size)
@@ -69,15 +64,23 @@ public sealed class MovePartitionOperation(DiskInfo disk, ulong offset, string d
         ctx.Core.ValidateMove(disk.DevicePath, entry.Slot, newOffset);
 
         // --- thực thi ---
-        Directory.CreateDirectory(ctx.JournalDirectory);
-        ctx.Log($"Offline partition {real.PartitionNumber} trên Disk {DiskNumber}");
-        ctx.Storage.SetOffline(DiskNumber, real.PartitionNumber, offline: true);
+        var letters = DetachedPaths.Take(ctx, DiskNumber, real, journal, newOffset);
 
         // Từ đây KHÔNG hủy giữa chừng: core chỉ dừng ở ranh giới chunk và cần resume.
-        ctx.Core.MovePartition(disk.DevicePath, entry.Slot, newOffset, journal, progress, ct);
+        try
+        {
+            ctx.Core.MovePartition(disk.DevicePath, entry.Slot, newOffset, journal, progress, ct);
+        }
+        catch when (!Journals.IsPending(journal))
+        {
+            // Chưa ghi gì: trả partition về như cũ
+            letters.Release();
+            Journals.ForgetPaths(journal);
+            throw;
+        }
         ctx.Log("Đã copy dữ liệu và cập nhật bảng phân vùng");
-
-        BringOnline(ctx, DiskNumber, newOffset);
+        letters.Release(newOffset);
+        Journals.ForgetPaths(journal);
     }
 
     internal static void BringOnline(OperationContext ctx, uint diskNumber, ulong offset)

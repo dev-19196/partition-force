@@ -1,18 +1,27 @@
 //! Đổi kích thước FAT32 / exFAT (giữ điểm bắt đầu) — việc Windows không làm được.
 //!
-//! Phạm vi (an toàn, không dời dữ liệu):
-//! - Mở rộng: tới mức bảng FAT (và allocation bitmap của exFAT) hiện có còn chứa đủ cluster.
-//! - Thu nhỏ: chỉ khi mọi cluster nằm trong phần bị cắt đều trống.
+//! Hai cách, [`resize_journaled`] tự chọn:
+//! - Tại chỗ (file này): mở rộng tới mức bảng FAT (và allocation bitmap của exFAT) hiện có còn chứa đủ cluster;
+//!   thu nhỏ khi mọi cluster nằm trong phần bị cắt đều trống. Không cần journal.
+//! - Dời dữ liệu ([`crate::fatmove`]): thu nhỏ khi phần đuôi có file, hoặc mở rộng cần bảng FAT lớn hơn.
 //!
-//! Thứ tự ghi:
+//! Thứ tự ghi khi làm tại chỗ:
 //! - Mở rộng: bảng phân vùng → xóa sạch entry FAT/bit bitmap mới → boot sector (backup trước, chính sau).
 //! - Thu nhỏ: boot sector (backup trước, chính sau) → bảng phân vùng.
 //!   Ở mọi thời điểm file system không lớn hơn partition chứa nó.
 
 use crate::device::BlockDevice;
 use crate::error::{invalid, Error, Result};
-use crate::table;
+use crate::mover::Progress;
+use crate::table::{self, PartitionEntry};
+use crate::{ebr, fatmove};
 use serde::Serialize;
+use std::path::Path;
+
+/// FAT32 phải có ≥ 65525 cluster, nếu không sẽ bị hiểu là FAT16.
+pub(crate) const MIN_FAT32: u64 = 65_525;
+pub(crate) const MAX_FAT32: u64 = 0x0FFF_FFF4;
+pub(crate) const MAX_EXFAT: u64 = 0xFFFF_FFF5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum FatKind {
@@ -20,28 +29,32 @@ pub enum FatKind {
     ExFat,
 }
 
-/// Giới hạn kích thước partition (byte) có thể đặt cho file system này mà không dời dữ liệu.
+/// Giới hạn kích thước partition (byte) có thể đặt cho file system này.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FatLimits {
     pub kind: FatKind,
     pub current: u64,
+    /// Nhỏ nhất / lớn nhất nếu được dời dữ liệu (chưa xét chỗ trống trên disk).
     pub min: u64,
     pub max: u64,
+    /// Khoảng làm được tại chỗ, không dời dữ liệu.
+    pub min_in_place: u64,
+    pub max_in_place: u64,
     pub cluster_size: u64,
 }
 
-fn u16le(b: &[u8], o: usize) -> u16 {
+pub(crate) fn u16le(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
 }
-fn u32le(b: &[u8], o: usize) -> u32 {
+pub(crate) fn u32le(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
-fn u64le(b: &[u8], o: usize) -> u64 {
+pub(crate) fn u64le(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-fn read(dev: &dyn BlockDevice, offset: u64, len: u64) -> Result<Vec<u8>> {
+pub(crate) fn read(dev: &dyn BlockDevice, offset: u64, len: u64) -> Result<Vec<u8>> {
     let mut b = vec![0u8; len as usize];
     dev.read_at(offset, &mut b)?;
     Ok(b)
@@ -49,16 +62,16 @@ fn read(dev: &dyn BlockDevice, offset: u64, len: u64) -> Result<Vec<u8>> {
 
 // ---------------- FAT32 ----------------
 
-struct Fat32 {
-    base: u64,
-    bps: u64,
-    spc: u64,
-    rsvd: u64,
-    nfats: u64,
-    fatsz: u64,
-    fsinfo: u64,
-    bkboot: u64,
-    clusters: u64,
+pub(crate) struct Fat32 {
+    pub base: u64,
+    pub bps: u64,
+    pub spc: u64,
+    pub rsvd: u64,
+    pub nfats: u64,
+    pub fatsz: u64,
+    pub fsinfo: u64,
+    pub bkboot: u64,
+    pub clusters: u64,
 }
 
 impl Fat32 {
@@ -76,6 +89,10 @@ impl Fat32 {
             return None;
         }
         let data = rsvd + nfats * fatsz;
+        // Bảng FAT phải chứa đủ entry cho mọi cluster, nếu không là boot sector hỏng
+        if nfats == 0 || tot <= data || fatsz * bps / 4 < (tot - data) / spc + 2 {
+            return None;
+        }
         Some(Self {
             base,
             bps,
@@ -88,17 +105,17 @@ impl Fat32 {
             clusters: (tot - data) / spc,
         })
     }
-    fn data_start(&self) -> u64 {
+    pub fn data_start(&self) -> u64 {
         self.rsvd + self.nfats * self.fatsz
     }
     /// Số cluster tối đa bảng FAT chứa được.
-    fn fat_capacity(&self) -> u64 {
+    pub fn fat_capacity(&self) -> u64 {
         self.fatsz * self.bps / 4 - 2
     }
     fn len_for(&self, clusters: u64) -> u64 {
         (self.data_start() + clusters * self.spc) * self.bps
     }
-    fn fat(&self, dev: &dyn BlockDevice) -> Result<Vec<u8>> {
+    pub fn fat(&self, dev: &dyn BlockDevice) -> Result<Vec<u8>> {
         read(dev, self.base + self.rsvd * self.bps, self.fatsz * self.bps)
     }
 }
@@ -106,18 +123,22 @@ impl Fat32 {
 fn fat32_limits(dev: &dyn BlockDevice, f: &Fat32) -> Result<FatLimits> {
     let fat = f.fat(dev)?;
     let mut last_used = 1u64; // cluster 0,1 dự trữ
+    let mut used = 0u64;
     for c in 2..f.clusters + 2 {
         if u32le(&fat, c as usize * 4) & 0x0FFF_FFFF != 0 {
             last_used = c;
+            used += 1;
         }
     }
-    // FAT32 phải có ≥ 65525 cluster, nếu không sẽ bị hiểu là FAT16
-    let min_clusters = (last_used - 1).max(65_525);
+    let biggest = f.rsvd + f.nfats * ((MAX_FAT32 + 2) * 4).div_ceil(f.bps) + MAX_FAT32 * f.spc;
+    let max_in_place = f.len_for(f.fat_capacity()).min(u32::MAX as u64 * f.bps);
     Ok(FatLimits {
         kind: FatKind::Fat32,
         current: f.len_for(f.clusters),
-        min: f.len_for(min_clusters),
-        max: f.len_for(f.fat_capacity()),
+        min: f.len_for(used.max(MIN_FAT32)),
+        max: (biggest.min(u32::MAX as u64) * f.bps).max(max_in_place),
+        min_in_place: f.len_for((last_used - 1).max(MIN_FAT32)),
+        max_in_place,
         cluster_size: f.spc * f.bps,
     })
 }
@@ -162,15 +183,15 @@ fn fat32_write(dev: &dyn BlockDevice, f: &Fat32, new_clusters: u64) -> Result<()
 
 // ---------------- exFAT ----------------
 
-struct ExFat {
-    base: u64,
-    bps: u64,
-    spc: u64,
-    fat_off: u64,
-    fat_len: u64,
-    heap_off: u64,
-    clusters: u64,
-    root: u32,
+pub(crate) struct ExFat {
+    pub base: u64,
+    pub bps: u64,
+    pub spc: u64,
+    pub fat_off: u64,
+    pub fat_len: u64,
+    pub heap_off: u64,
+    pub clusters: u64,
+    pub root: u32,
 }
 
 impl ExFat {
@@ -203,7 +224,7 @@ impl ExFat {
     fn len_for(&self, clusters: u64) -> u64 {
         (self.heap_off + clusters * self.spc) * self.bps
     }
-    fn fat(&self, dev: &dyn BlockDevice) -> Result<Vec<u8>> {
+    pub fn fat(&self, dev: &dyn BlockDevice) -> Result<Vec<u8>> {
         read(dev, self.base + self.fat_off * self.bps, self.fat_len * self.bps)
     }
     /// Đọc chuỗi cluster theo FAT (dừng ở EOC/0, tối đa `max`).
@@ -221,7 +242,7 @@ impl ExFat {
         out
     }
     /// Vị trí allocation bitmap: (cluster đầu, độ dài byte, danh sách cluster).
-    fn bitmap(&self, dev: &dyn BlockDevice, fat: &[u8]) -> Result<(Vec<u32>, u64)> {
+    pub fn bitmap(&self, dev: &dyn BlockDevice, fat: &[u8]) -> Result<(Vec<u32>, u64)> {
         for c in self.chain(fat, self.root, 64) {
             let dir = read(dev, self.cluster_offset(c), self.cluster_bytes())?;
             for e in dir.chunks_exact(32) {
@@ -243,7 +264,7 @@ impl ExFat {
         }
         Err(Error::BadTable("exFAT: không tìm thấy allocation bitmap".into()))
     }
-    fn read_bitmap(&self, dev: &dyn BlockDevice, chain: &[u32], len: u64) -> Result<Vec<u8>> {
+    pub fn read_bitmap(&self, dev: &dyn BlockDevice, chain: &[u32], len: u64) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(len as usize);
         for &c in chain {
             out.extend(read(dev, self.cluster_offset(c), self.cluster_bytes())?);
@@ -253,7 +274,7 @@ impl ExFat {
     }
 }
 
-fn bit(bm: &[u8], i: u64) -> bool {
+pub(crate) fn bit(bm: &[u8], i: u64) -> bool {
     bm[(i / 8) as usize] & (1 << (i % 8)) != 0
 }
 
@@ -262,12 +283,15 @@ fn exfat_limits(dev: &dyn BlockDevice, x: &ExFat) -> Result<FatLimits> {
     let (chain, len) = x.bitmap(dev, &fat)?;
     let bm = x.read_bitmap(dev, &chain, len)?;
     let last_used = (0..x.clusters).rev().find(|&i| bit(&bm, i)).map(|i| i + 1).unwrap_or(1);
-    let cap = (x.fat_len * x.bps / 4 - 2).min(len * 8).min(0xFFFF_FFF5);
+    let used = (0..x.clusters).filter(|&i| bit(&bm, i)).count() as u64;
+    let cap = (x.fat_len * x.bps / 4 - 2).min(len * 8).min(MAX_EXFAT);
     Ok(FatLimits {
         kind: FatKind::ExFat,
         current: x.len_for(x.clusters),
-        min: x.len_for(last_used),
-        max: x.len_for(cap),
+        min: x.len_for(used.max(1)),
+        max: x.len_for(MAX_EXFAT),
+        min_in_place: x.len_for(last_used),
+        max_in_place: x.len_for(cap),
         cluster_size: x.cluster_bytes(),
     })
 }
@@ -336,7 +360,7 @@ fn exfat_write(dev: &dyn BlockDevice, x: &ExFat, new_clusters: u64) -> Result<()
 
 // ---------------- API ----------------
 
-enum Fs {
+pub(crate) enum Fs {
     Fat32(Fat32),
     ExFat(ExFat),
 }
@@ -358,7 +382,7 @@ fn detect(dev: &dyn BlockDevice, offset: u64) -> Result<Fs> {
     Err(Error::Unsupported("partition không phải FAT32 hoặc exFAT".into()))
 }
 
-/// Giới hạn kích thước (byte) partition FAT32/exFAT tại `offset` có thể đổi sang mà không dời dữ liệu.
+/// Giới hạn kích thước (byte) partition FAT32/exFAT tại `offset` có thể đổi sang.
 pub fn limits(dev: &dyn BlockDevice, offset: u64) -> Result<FatLimits> {
     match detect(dev, offset)? {
         Fs::Fat32(f) => fat32_limits(dev, &f),
@@ -366,11 +390,10 @@ pub fn limits(dev: &dyn BlockDevice, offset: u64) -> Result<FatLimits> {
     }
 }
 
-/// Đổi kích thước partition FAT32/exFAT tại `offset` thành `new_length` byte (giữ điểm bắt đầu).
-/// File system dùng trọn số cluster vừa với `new_length`; phần lẻ cuối partition để trống.
-pub fn resize(dev: &dyn BlockDevice, offset: u64, new_length: u64) -> Result<FatLimits> {
+/// Kiểm tra yêu cầu so với bảng phân vùng: partition tồn tại và phần mở rộng không đè lên gì phía sau.
+fn check_target(dev: &dyn BlockDevice, offset: u64, new_length: u64) -> Result<PartitionEntry> {
     let ss = dev.sector_size() as u64;
-    if new_length % ss != 0 {
+    if new_length % ss != 0 || new_length == 0 {
         return invalid("kích thước mới không căn sector");
     }
     let layout = table::read_layout(dev)?;
@@ -379,11 +402,8 @@ pub fn resize(dev: &dyn BlockDevice, offset: u64, new_length: u64) -> Result<Fat
         .iter()
         .find(|p| p.offset == offset && !table::is_mbr_container(&p.type_id))
         .ok_or_else(|| Error::Invalid(format!("không có partition tại byte {offset}")))?;
-    if p.logical {
-        return Err(Error::Unsupported("đổi kích thước partition logical".into()));
-    }
     let end = offset + new_length;
-    let next = layout
+    let mut next = layout
         .partitions
         .iter()
         .filter(|o| o.offset > offset && !(o.logical && !p.logical))
@@ -391,19 +411,72 @@ pub fn resize(dev: &dyn BlockDevice, offset: u64, new_length: u64) -> Result<Fat
         .min()
         .unwrap_or(layout.usable_end)
         .min(layout.usable_end);
+    if p.logical {
+        // EBR của logical phía sau nằm trong khe trước nó, không được đè lên
+        let ebrs = ebr::read_model(dev)?.logicals.into_iter().map(|l| l.ebr * ss);
+        next = ebrs.filter(|&e| e > offset).fold(next, u64::min);
+    }
     if end > next {
         return invalid(format!("kích thước mới chồng lên partition phía sau (tối đa {} byte)", next - offset));
     }
+    Ok(p.clone())
+}
 
+fn limits_of(dev: &dyn BlockDevice, fs: &Fs) -> Result<FatLimits> {
+    match fs {
+        Fs::Fat32(f) => fat32_limits(dev, f),
+        Fs::ExFat(x) => exfat_limits(dev, x),
+    }
+}
+
+impl FatLimits {
+    /// Làm được mà không dời dữ liệu.
+    pub fn in_place(&self, new_length: u64) -> bool {
+        new_length >= self.min_in_place && new_length <= self.max_in_place.max(self.current) + self.cluster_size
+    }
+}
+
+/// Đổi kích thước partition FAT32/exFAT tại `offset` thành `new_length` byte (giữ điểm bắt đầu), dời dữ liệu nếu cần.
+/// Bị ngắt sau khi `journal` xuất hiện → chạy tiếp bằng [`crate::pending::resume`]; trước đó thì file system chưa đổi.
+/// `journal` phải nằm ngoài partition này.
+pub fn resize_journaled(
+    dev: &dyn BlockDevice,
+    device_path: &str,
+    offset: u64,
+    new_length: u64,
+    journal: &Path,
+    progress: Progress,
+) -> Result<FatLimits> {
+    let p = check_target(dev, offset, new_length)?;
+    let _locks = dev.lock_volumes(&[(offset, p.length)], true)?;
     let fs = detect(dev, offset)?;
-    let lim = match &fs {
-        Fs::Fat32(f) => fat32_limits(dev, f)?,
-        Fs::ExFat(x) => exfat_limits(dev, x)?,
-    };
-    if new_length < lim.min || new_length > lim.max.max(lim.current) + lim.cluster_size {
+    let lim = limits_of(dev, &fs)?;
+    if lim.in_place(new_length) {
+        return resize_locked(dev, &p, new_length);
+    }
+    if new_length < lim.min || new_length > lim.max + lim.cluster_size {
+        return invalid(format!("kích thước hợp lệ: {} – {} byte", lim.min, lim.max));
+    }
+    fatmove::run(dev, device_path, &fs, offset, p.length, new_length, journal, progress)?;
+    limits(dev, offset)
+}
+
+/// Đổi kích thước tại chỗ, từ chối nếu phải dời dữ liệu.
+/// File system dùng trọn số cluster vừa với `new_length`; phần lẻ cuối partition để trống.
+pub fn resize(dev: &dyn BlockDevice, offset: u64, new_length: u64) -> Result<FatLimits> {
+    let p = check_target(dev, offset, new_length)?;
+    let _locks = dev.lock_volumes(&[(offset, p.length)], true)?;
+    resize_locked(dev, &p, new_length)
+}
+
+fn resize_locked(dev: &dyn BlockDevice, p: &PartitionEntry, new_length: u64) -> Result<FatLimits> {
+    let offset = p.offset;
+    let fs = detect(dev, offset)?;
+    let lim = limits_of(dev, &fs)?;
+    if !lim.in_place(new_length) {
         return invalid(format!(
-            "kích thước hợp lệ: {} – {} byte (thu nhỏ hơn cần dời dữ liệu; mở rộng hơn cần FAT lớn hơn)",
-            lim.min, lim.max
+            "không dời dữ liệu thì chỉ đổi được trong khoảng {} – {} byte",
+            lim.min_in_place, lim.max_in_place
         ));
     }
 
@@ -417,7 +490,7 @@ pub fn resize(dev: &dyn BlockDevice, offset: u64, new_length: u64) -> Result<Fat
             fat32_write(dev, f, clusters)?;
         }
         Fs::ExFat(x) => {
-            let cap = (x.fat_len * x.bps / 4 - 2).min(0xFFFF_FFF5);
+            let cap = (x.fat_len * x.bps / 4 - 2).min(MAX_EXFAT);
             let clusters = ((new_length / x.bps).saturating_sub(x.heap_off) / x.spc).min(cap);
             exfat_write(dev, x, clusters)?;
         }

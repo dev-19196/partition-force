@@ -75,6 +75,10 @@ try {
     Copy-Item $Pforge (Join-Path $mount 'Windows\System32\pforge.exe') -Force
     New-Item -ItemType Directory (Join-Path $mount 'PartitionForge') -Force | Out-Null
     Copy-Item $runPlan (Join-Path $mount 'PartitionForge\run-plan.ps1') -Force
+    # Bước gộp partition cần robocopy (WinPE thường có sẵn)
+    if (-not (Test-Path (Join-Path $mount 'Windows\System32\robocopy.exe'))) {
+        Copy-Item (Join-Path $env:SystemRoot 'System32\robocopy.exe') (Join-Path $mount 'Windows\System32') -Force
+    }
 
     @'
 @echo off

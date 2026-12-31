@@ -215,7 +215,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         uint? keep = SelectedDisk?.Number;
         try
         {
-            var disks = await Task.Run(() => _storage.GetDisks());
+            var disks = await Task.Run(() => _storage.GetDisks().Select(d => _coreAvailable ? _core.WithEbrOffsets(d) : d).ToList());
             Disks.Clear();
             foreach (var d in disks) Disks.Add(d);
             SelectedDisk = Disks.FirstOrDefault(d => d.Number == keep) ?? Disks.FirstOrDefault();
@@ -254,7 +254,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 fat = await Task.Run(() => _core.GetFatLimits(dev, p.Offset));
                 minBytes = Math.Max(minBytes, fat.Min);
                 hi = Math.Min(hi, p.Offset + fat.Max);
-                AddLog($"{p.FileSystem} {p.Display}: resize được {Bytes.Format(fat.Min)} – {Bytes.Format(fat.Max)}");
+                AddLog($"{p.FileSystem} {p.Display}: thu nhỏ được tới {Bytes.Format(fat.Min)} " +
+                       $"(không dời file: {Bytes.Format(fat.MinInPlace)})");
             }
             catch (Exception ex)
             {
@@ -287,14 +288,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         string? blocked =
             !_coreAvailable ? "Thiếu pforge_core.dll."
             : seg.Disk.IsReadOnly ? "Disk read-only."
-            : p.IsSystem ? "Partition EFI / System Reserved."
-            : p.IsLogical ? "Partition logical (đổi sang primary để di chuyển)."
+            : p.IsSystem ? MovePartitionOperation.SystemReason(p)
             : null;
         string? note = p.IsBoot
             ? "Đây là ổ Windows: di chuyển (kể cả mở rộng sang trái) sẽ chạy ở chế độ PreOS — máy khởi động lại vào WinPE."
             : null;
 
-        if (ResizeMoveDialog.Ask(p.Display, lo, hi, p.Offset, p.Size, minBytes, blocked is null, blocked, note) is not { } r)
+        if (ResizeMoveDialog.Ask(p.Display, lo, hi, p.Offset, p.Size, minBytes, blocked is null, blocked, note, fat) is not { } r)
             return;
 
         bool moving = r.Offset != p.Offset;
@@ -1069,8 +1069,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task CheckPendingJournalsAsync()
     {
-        if (!Directory.Exists(_ctx.JournalDirectory)) return;
-        foreach (string file in Directory.GetFiles(_ctx.JournalDirectory, "move-disk*.json"))
+        foreach (string file in Journals.FindAll(_ctx))
         {
             JournalInfo? j;
             try
@@ -1085,8 +1084,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (j is null) continue;
 
             var answer = MessageBox.Show(
-                $"Có thao tác di chuyển partition dở dang trên {j.DevicePath} ({j.Percent:0.#}%, giai đoạn {j.Phase}).\n\n" +
-                "Cần resume để dữ liệu nhất quán. Resume ngay?",
+                $"Có thao tác dở dang trên {j.DevicePath}: {j.Describe}.\n\n" +
+                "Cần chạy tiếp để dữ liệu nhất quán. Chạy tiếp ngay?",
                 "Thao tác dở dang", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (answer != MessageBoxResult.Yes)
             {
@@ -1101,9 +1100,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 var progress = new Progress<double>(v => Progress = v * 100);
                 await Task.Run(() =>
                 {
+                    uint? disk = TryParseDiskNumber(j.DevicePath);
+                    // Máy đã khởi động lại thì Windows có thể đã đưa partition online: phải gỡ ra trước khi ghi sector
+                    if (disk is { } d)
+                        foreach (var p in _storage.GetPartitions(d).Where(p => j.PossibleOffsets.Contains(p.Offset) && !p.IsOffline))
+                            DetachedPaths.Take(_ctx, d, p);
                     _core.Resume(file, progress);
-                    if (TryParseDiskNumber(j.DevicePath) is { } disk)
-                        MovePartitionOperation.BringOnline(_ctx, disk, j.NewOffset);
+                    if (disk is { } n) MovePartitionOperation.BringOnline(_ctx, n, j.FinalOffset);
                 });
                 AddLog($"✓ Resume xong {j.DevicePath}");
             }
@@ -1117,6 +1120,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 IsBusy = false;
                 Progress = 0;
             }
+        }
+        try
+        {
+            await Task.Run(() => Journals.RestorePending(_ctx));
+        }
+        catch (Exception ex)
+        {
+            AddLog($"✗ Trả lại ký tự ổ: {ex.Message}");
         }
         await RefreshAsync();
     }

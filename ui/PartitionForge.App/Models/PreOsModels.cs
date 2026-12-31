@@ -2,13 +2,17 @@ namespace PartitionForge.Models;
 
 // JSON (camelCase) dùng chung với scripts/winpe/run-plan.ps1 — đổi tên trường phải sửa cả hai bên.
 
-/// <param name="Kind">move | resize | delete | format | create | copy | clone | convert | label | active | hidden | logical</param>
-/// <param name="Value">active/hidden/logical: bật (true) hay tắt (false).</param>
+/// <param name="Kind">move | resize | delete | format | create | copy | clone | convert | label | active | hidden | logical
+/// | merge | wipe | letter</param>
+/// <param name="Value">active/hidden/logical: bật (true) hay tắt (false); wipe: xóa sạch cả disk.</param>
 /// <param name="DiskId">Disk bị sửa (copy: disk ĐÍCH).</param>
 /// <param name="Offset">Partition bị sửa (copy: vị trí ĐÍCH).</param>
-/// <param name="Size">resize/create: kích thước mới; move/copy: kích thước partition.</param>
+/// <param name="Size">resize/create/merge: kích thước mới; move/copy/wipe: kích thước partition.</param>
 /// <param name="SourceDiskId">copy: disk nguồn.</param>
-/// <param name="SourceOffset">copy: vị trí partition nguồn.</param>
+/// <param name="SourceOffset">copy: vị trí partition nguồn; merge: partition bị gộp (sẽ bị xóa).</param>
+/// <param name="Folder">merge: thư mục nhận file trong partition đích.</param>
+/// <param name="Mode">wipe: zero | random | 3pass.</param>
+/// <param name="Letter">letter: ký tự ổ mới, null = gỡ. WinPE sửa trong registry của Windows đang tắt.</param>
 public sealed record PlanStep(
     string Kind,
     string DiskId,
@@ -24,7 +28,10 @@ public sealed record PlanStep(
     string? Map = null,
     string? NewDiskId = null,
     string? Style = null,
-    bool? Value = null);
+    bool? Value = null,
+    string? Folder = null,
+    string? Mode = null,
+    string? Letter = null);
 
 public sealed record PlanBcd(string PeEntry, string DeviceEntry, string PreviousDefault);
 

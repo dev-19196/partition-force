@@ -68,7 +68,8 @@ public sealed class StorageService : IDisposable
                     Val<bool>(p, "IsBoot"),
                     Val<bool>(p, "IsHidden"),
                     Val<bool>(p, "IsOffline"),
-                    vol is null ? null : Str(vol, "FileSystem"),
+                    // WMI trả chuỗi rỗng cho volume RAW
+                    vol is null ? null : Str(vol, "FileSystem") is { Length: > 0 } fs ? fs : null,
                     vol is null ? null : Str(vol, "FileSystemLabel"),
                     vol is null ? null : Opt<ulong>(vol, "SizeRemaining"),
                     Val<bool>(p, "IsActive")));
@@ -192,12 +193,22 @@ public sealed class StorageService : IDisposable
         Invoke(vol, "SetFileSystemLabel", args);
     }
 
-    public void RemoveLetter(uint diskNumber, uint partitionNumber, char letter)
+    public void RemoveLetter(uint diskNumber, uint partitionNumber, char letter) =>
+        RemoveAccessPath(diskNumber, partitionNumber, $"{letter}:\\");
+
+    /// <summary>Ký tự ổ ("E:\") và thư mục mount của partition, không gồm đường dẫn \\?\Volume{…}\ luôn có sẵn.</summary>
+    public IReadOnlyList<string> GetAccessPaths(uint diskNumber, uint partitionNumber)
+    {
+        using var p = GetPartition(diskNumber, partitionNumber);
+        return (Raw(p, "AccessPaths") as string[] ?? []).Where(x => !x.StartsWith(@"\\", StringComparison.Ordinal)).ToList();
+    }
+
+    public void RemoveAccessPath(uint diskNumber, uint partitionNumber, string path)
     {
         using var p = GetPartition(diskNumber, partitionNumber);
         var args = new CimMethodParametersCollection
         {
-            CimMethodParameter.Create("AccessPath", $"{letter}:\\", CimType.String, CimFlags.In),
+            CimMethodParameter.Create("AccessPath", path, CimType.String, CimFlags.In),
         };
         Invoke(p, "RemoveAccessPath", args);
     }
@@ -215,12 +226,15 @@ public sealed class StorageService : IDisposable
         DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToHashSet();
 
     /// <summary>Gán ký tự ổ cho partition (vd sau khi đổi kiểu bảng làm mất ký tự).</summary>
-    public void AssignLetter(uint diskNumber, uint partitionNumber, char letter)
+    public void AssignLetter(uint diskNumber, uint partitionNumber, char letter) =>
+        AddAccessPath(diskNumber, partitionNumber, $"{letter}:\\");
+
+    public void AddAccessPath(uint diskNumber, uint partitionNumber, string path)
     {
         using var p = GetPartition(diskNumber, partitionNumber);
         var args = new CimMethodParametersCollection
         {
-            CimMethodParameter.Create("AccessPath", $"{letter}:\\", CimType.String, CimFlags.In),
+            CimMethodParameter.Create("AccessPath", path, CimType.String, CimFlags.In),
         };
         Invoke(p, "AddAccessPath", args);
     }
@@ -237,7 +251,10 @@ public sealed class StorageService : IDisposable
         Invoke(disk, "Initialize", args);
     }
 
-    /// <summary>Offline = gỡ volume khỏi hệ thống, cần trước khi ghi sector trực tiếp vào vùng partition.</summary>
+    /// <summary>
+    /// Offline / online một partition. KHÔNG dùng Offline để ghi sector: Windows chặn cả đọc ghi thô vào vùng của volume
+    /// offline, và từ chối offline khi còn ký tự ổ (mã 42014). Core tự khóa + dismount volume thay cho việc này.
+    /// </summary>
     public void SetOffline(uint diskNumber, uint partitionNumber, bool offline)
     {
         using var p = GetPartition(diskNumber, partitionNumber);

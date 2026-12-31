@@ -11,6 +11,9 @@ use std::ptr::NonNull;
 /// dùng 4096 để an toàn với cả disk 4Kn).
 pub const IO_ALIGN: usize = 4096;
 
+/// Các volume đang bị khóa; thả ra là mở khóa.
+pub type VolumeLocks = Vec<File>;
+
 pub trait BlockDevice {
     fn sector_size(&self) -> u32;
     fn size(&self) -> u64;
@@ -19,6 +22,13 @@ pub trait BlockDevice {
     /// offset và buf.len() phải là bội của sector_size.
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()>;
     fn flush(&self) -> Result<()>;
+    /// Khóa + dismount mọi volume nằm trong các vùng `(offset, độ dài)` và giữ khóa tới khi kết quả bị thả.
+    /// Windows chặn ghi sector vào vùng của volume đang mount (và cả volume Offline), và nếu không dismount thì
+    /// dữ liệu còn trong cache chưa xuống disk. `force`: volume đang có chương trình dùng thì ép dismount.
+    /// Phải gọi TRƯỚC khi đọc file system. File image: không làm gì.
+    fn lock_volumes(&self, _ranges: &[(u64, u64)], _force: bool) -> Result<VolumeLocks> {
+        Ok(Vec::new())
+    }
     /// Báo OS đọc lại bảng phân vùng (Windows: IOCTL_DISK_UPDATE_PROPERTIES).
     fn refresh_os_view(&self) -> Result<()> {
         Ok(())
@@ -156,8 +166,8 @@ impl BlockDevice for FileDevice {
 pub fn find_physical_drive(disk_id: &str) -> Option<String> {
     (0..64).map(|n| format!(r"\\.\PhysicalDrive{n}")).find(|path| {
         open_device(path, false)
-            .and_then(|dev| crate::table::read_layout(dev.as_ref()))
-            .map(|l| l.disk_id.eq_ignore_ascii_case(disk_id))
+            .and_then(|dev| crate::table::read_identity(dev.as_ref()))
+            .map(|(_, id)| id.eq_ignore_ascii_case(disk_id))
             .unwrap_or(false)
     })
 }

@@ -4,17 +4,21 @@ namespace PartitionForge.Operations;
 
 /// <summary>
 /// Đổi kích thước (giữ nguyên điểm bắt đầu). NTFS/ReFS: MSFT_Partition.Resize.
-/// FAT32/exFAT: Rust core (Windows không resize được FAT) — mở rộng tới sức chứa của bảng FAT,
-/// thu nhỏ khi phần bị cắt không có dữ liệu.
+/// FAT32/exFAT: Rust core (Windows không resize được FAT). Khi phần đuôi có file hoặc bảng FAT hết chỗ,
+/// core dời dữ liệu và ghi lại bảng FAT, có journal.
 /// </summary>
 public sealed class ResizePartitionOperation(uint diskNumber, ulong offset, string display, ulong newSize, FatLimits? fat = null)
     : PendingOperation
 {
     public static bool IsFat(string? fs) => fs is "FAT32" or "exFAT" or "EXFAT";
 
+    private bool Relocates => fat is not null && !fat.InPlace(newSize);
+
     public override uint DiskNumber => diskNumber;
     public override bool SupportsPreOS => true;
-    public override string Title => $"Resize {display} {At(offset)} (Disk {diskNumber}) → {Bytes.Format(newSize)}";
+    public override bool IsRawWrite => Relocates;
+    public override string Title =>
+        $"Resize {display} {At(offset)} (Disk {diskNumber}) → {Bytes.Format(newSize)}{(Relocates ? " [dời dữ liệu]" : "")}";
 
     public override void Project(VirtualDisk layout)
     {
@@ -24,14 +28,12 @@ public sealed class ResizePartitionOperation(uint diskNumber, ulong offset, stri
             Require(newSize >= used, $"Không thu nhỏ dưới dung lượng đang dùng ({Bytes.Format(used)}).");
         if (newSize > p.Size)
             layout.EnsureFree(p.Offset, newSize, except: p, insideExtended: p.IsLogical);
-        if (IsFat(p.FileSystem))
-        {
-            Require(!p.IsLogical, "Chưa hỗ trợ resize FAT32/exFAT trên partition logical.");
-            if (fat is not null)
-                Require(newSize >= fat.Min && newSize <= fat.Max,
-                    $"{p.FileSystem}: kích thước hợp lệ {Bytes.Format(fat.Min)} – {Bytes.Format(fat.Max)} " +
-                    "(nhỏ hơn cần dời dữ liệu; lớn hơn cần bảng FAT lớn hơn — sao lưu rồi format lại).");
-        }
+        if (newSize > p.Size && p.IsLogical)
+            Require(!layout.Partitions.Any(o => o.IsLogical && o.Offset > p.Offset && o.Offset - o.EbrGap < p.Offset + newSize),
+                "Phải chừa chỗ trống ngay trước partition logical phía sau (chỗ của EBR).");
+        if (IsFat(p.FileSystem) && fat is not null)
+            Require(newSize >= fat.Min && newSize <= fat.Max,
+                $"{p.FileSystem}: kích thước hợp lệ {Bytes.Format(fat.Min)} – {Bytes.Format(fat.Max)}.");
         Affected = new AffectedRange(diskNumber, offset, offset + Math.Max(p.Size, newSize));
         ulong? usedBefore = p.UsedBytes;
         p.Size = newSize;
@@ -48,7 +50,7 @@ public sealed class ResizePartitionOperation(uint diskNumber, ulong offset, stri
         var real = ctx.Storage.GetPartitions(DiskNumber).First(x => x.PartitionNumber == number);
         if (IsFat(real.FileSystem))
         {
-            ExecuteFat(ctx, real);
+            ExecuteFat(ctx, real, progress);
             progress.Report(1);
             return;
         }
@@ -59,25 +61,33 @@ public sealed class ResizePartitionOperation(uint diskNumber, ulong offset, stri
         progress.Report(1);
     }
 
-    private void ExecuteFat(OperationContext ctx, PartitionInfo real)
+    private void ExecuteFat(OperationContext ctx, PartitionInfo real, IProgress<double> progress)
     {
         Require(!real.IsBoot && !real.IsSystem, "Không resize FAT của partition hệ thống/boot (ESP) khi Windows đang chạy.");
         string device = $@"\\.\PhysicalDrive{DiskNumber}";
         var lim = ctx.Core.GetFatLimits(device, offset);
         Require(newSize >= lim.Min && newSize <= lim.Max,
             $"{real.FileSystem}: kích thước hợp lệ {Bytes.Format(lim.Min)} – {Bytes.Format(lim.Max)}.");
+        string journal = Journals.Prepare(ctx, "fat", DiskNumber, ctx.Storage.GetPartitions(DiskNumber),
+            offset, offset + Math.Max(real.Size, newSize));
 
-        // Offline để Windows không giữ cache boot sector/FAT cũ
-        bool offlined = !real.IsOffline;
-        if (offlined) ctx.Storage.SetOffline(DiskNumber, real.PartitionNumber, offline: true);
+        var letters = DetachedPaths.Take(ctx, DiskNumber, real, journal);
         try
         {
-            ctx.Core.FatResize(device, offset, newSize);
+            ctx.Core.FatResize(device, offset, newSize, journal, progress);
             ctx.Log($"{real.FileSystem} {display}: {Bytes.Format(real.Size)} → {Bytes.Format(newSize)}");
         }
         finally
         {
-            if (offlined) MovePartitionOperation.BringOnline(ctx, DiskNumber, offset);
+            if (Journals.IsPending(journal))
+            {
+                ctx.Log($"{display} chưa dùng được vì thao tác chưa xong — mở lại PartitionForge để chạy tiếp.");
+            }
+            else
+            {
+                letters.Release();
+                Journals.ForgetPaths(journal);
+            }
         }
     }
 }
@@ -164,6 +174,7 @@ public sealed class CreatePartitionOperation(uint diskNumber, ulong offset, ulon
             FileSystem = fileSystem,
             Label = label,
             IsLogical = logical,
+            EbrGap = logical ? VirtualDisk.MaxEbrGap : 0,
             IsChanged = true,
         });
     }

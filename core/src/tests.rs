@@ -436,10 +436,12 @@ fn convert_mbr_gpt_khu_hoi() {
     assert_eq!(back.disk_id, "0BADCAFE");
     assert_eq!(back.partitions[0].type_id, "0x07");
     verify(&dev, 20 * MIB, 30 * MIB);
-    // chữ ký GPT cũ đã bị xóa
-    let mut sec = vec![0u8; SS as usize];
-    dev.read_at(SS, &mut sec).unwrap();
-    assert_ne!(&sec[0..8], b"EFI PART");
+    // hai bản GPT cũ (header + mảng entry) bị xóa hết, không đụng tới partition
+    let mut gpt = vec![0u8; 33 * SS as usize];
+    for at in [SS, dev.size() - 33 * SS] {
+        dev.read_at(at, &mut gpt).unwrap();
+        assert!(gpt.iter().all(|&b| b == 0), "còn sót GPT ở byte {at}");
+    }
 }
 
 #[test]
@@ -537,9 +539,6 @@ fn logical_tu_choi() {
     ebr::to_logical(&dev2, 2).unwrap();
     ebr::to_logical(&dev2, 3).unwrap();
     assert!(matches!(ebr::to_primary(&dev2, 5), Err(Error::Invalid(_))), "logical ở giữa");
-    // logical không di chuyển được
-    let l = table::read_layout(&dev2).unwrap();
-    assert!(matches!(mover::validate_move(&l, 5, 40 * MIB), Err(Error::Unsupported(_))));
 }
 
 #[test]
@@ -698,8 +697,8 @@ fn fat32_mo_rong_thu_nho() {
     let dev = make_fat32(&dir);
     let lim = fatresize::limits(&dev, MIB).unwrap();
     assert_eq!(lim.current, 40 * MIB);
-    assert_eq!(lim.min, (1632 + 65_525) * SS, "tối thiểu 65525 cluster cho FAT32");
-    assert_eq!(lim.max, (1632 + 800 * 128 - 2) * SS);
+    assert_eq!(lim.min_in_place, (1632 + 65_525) * SS, "tối thiểu 65525 cluster cho FAT32");
+    assert_eq!(lim.max_in_place, (1632 + 800 * 128 - 2) * SS);
 
     fatresize::resize(&dev, MIB, 48 * MIB).unwrap();
     assert_eq!(fat32_tot(&dev, 0), lba(48 * MIB) as u32);
@@ -805,7 +804,7 @@ fn exfat_mo_rong_thu_nho() {
     let dev = make_exfat(&dir);
     let lim = fatresize::limits(&dev, MIB).unwrap();
     assert_eq!(lim.kind, fatresize::FatKind::ExFat);
-    assert_eq!(lim.min, (256 + 99 * 8) * SS);
+    assert_eq!(lim.min_in_place, (256 + 99 * 8) * SS);
 
     fatresize::resize(&dev, MIB, 48 * MIB).unwrap();
     check_exfat(&dev, 48 * MIB);

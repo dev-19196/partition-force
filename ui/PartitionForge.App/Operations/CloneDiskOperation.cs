@@ -52,6 +52,9 @@ public sealed record ClonePlan(IReadOnlyList<CloneItem> Items, VirtualPartition?
             long shift = (long)newStart - (long)after[0].Offset;
             afterItems.AddRange(after.Select(p => new CloneItem(p, (ulong)((long)p.Offset + shift))));
             flexEnd = newStart;
+            flexEnd -= after[0].EbrGap; // logical ngay sau: chừa chỗ cho EBR của nó
+            if (flexEnd <= extend.Offset)
+                throw new InvalidOperationException("Disk đích quá nhỏ cho các partition phía sau partition được chọn.");
         }
 
         ulong room = flexEnd - extend!.Offset;
@@ -109,8 +112,6 @@ public sealed class CloneDiskOperation(DiskInfo source, ClonePlan plan, DiskInfo
     public override void Project(VirtualDisk layout)
     {
         Require(source.Number != target.Number, "Nguồn và đích là cùng một disk.");
-        Require(!source.Partitions.Any(p => p.IsExtended),
-            "Chưa hỗ trợ clone disk MBR có extended/logical — đổi logical sang primary, hoặc đổi disk sang GPT trước.");
         Require(!target.IsReadOnly && !target.IsOffline, "Disk đích read-only hoặc offline.");
         Require(!target.IsBoot && !target.IsSystem, "Disk đích đang chạy Windows.");
         Require(source.LogicalSectorSize == target.LogicalSectorSize,
@@ -130,8 +131,22 @@ public sealed class CloneDiskOperation(DiskInfo source, ClonePlan plan, DiskInfo
                 Label = it.Source.Label,
                 SizeRemaining = it.Source.SizeRemaining,
                 GptType = it.Source.GptType,
+                IsLogical = it.Source.IsLogical,
+                EbrGap = it.Source.EbrGap,
                 IsChanged = true,
             });
+        }
+        layout.Extended.Clear();
+        var logical = layout.Partitions.Where(p => p.IsLogical).ToList();
+        if (logical.Count > 0)
+        {
+            // Như core: extended kéo tới partition primary kế tiếp hoặc cuối disk, để logical cuối còn mở rộng được
+            var primaries = layout.Partitions.Where(p => !p.IsLogical).ToList();
+            Require(primaries.Count < 4, "MBR tối đa 4 partition primary (gồm extended).");
+            ulong last = logical.Max(p => p.End);
+            ulong end = primaries.Where(p => p.Offset >= last).Select(p => p.Offset)
+                .DefaultIfEmpty(Bytes.AlignDown(layout.UsableEnd, Bytes.MiB)).Min();
+            layout.SetExtended(logical.Min(p => p.Offset - p.EbrGap), last, end, primaries);
         }
         Affected = new AffectedRange(target.Number, 0, target.Size);
     }
@@ -144,23 +159,10 @@ public sealed class CloneDiskOperation(DiskInfo source, ClonePlan plan, DiskInfo
     {
         Require(!source.IsBoot, "Clone disk Windows đang chạy chỉ thực hiện ở chế độ PreOS.");
 
-        // Offline các partition nguồn có volume để dữ liệu nhất quán (ESP/MSR không cần)
-        var offlined = new List<uint>();
-        foreach (var p in ctx.Storage.GetPartitions(source.Number).Where(p => !p.IsOffline && !p.IsSystem && p.FileSystem is not null))
-        {
-            ctx.Storage.SetOffline(source.Number, p.PartitionNumber, offline: true);
-            offlined.Add(p.PartitionNumber);
-        }
-        try
-        {
-            ctx.Core.CloneDisk(source.DevicePath, target.DevicePath,
-                plan.Items.Select(i => (i.Source.Offset, i.DstOffset)), newDiskId, keepIds, progress, ct);
-            ctx.Log($"Đã clone {plan.Items.Count} partition sang Disk {target.Number}");
-        }
-        finally
-        {
-            foreach (uint n in offlined) ctx.Storage.SetOffline(source.Number, n, offline: false);
-        }
+        // Core khóa các volume nguồn trong lúc copy để dữ liệu nhất quán
+        ctx.Core.CloneDisk(source.DevicePath, target.DevicePath,
+            plan.Items.Select(i => (i.Source.Offset, i.DstOffset)), newDiskId, keepIds, progress, ct);
+        ctx.Log($"Đã clone {plan.Items.Count} partition sang Disk {target.Number}");
 
         if (keepIds)
         {

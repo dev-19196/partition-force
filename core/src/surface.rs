@@ -113,6 +113,7 @@ pub fn wipe(dev: &dyn BlockDevice, offset: u64, len: u64, mode: WipeMode, chunk:
     if offset % ss != 0 || len % ss != 0 || offset + len > dev.size() || len == 0 {
         return invalid("vùng wipe không căn sector hoặc vượt kích thước disk");
     }
+    let _locks = dev.lock_volumes(&[(offset, len)], true)?;
     let chunk = chunk.max(ss) / ss * ss;
     let passes = mode.passes();
     let total = len * passes.len() as u64;

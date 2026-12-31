@@ -3,7 +3,7 @@
 //! An toàn theo thiết kế: nguồn chỉ đọc; bảng phân vùng đích chỉ được sửa SAU khi copy + flush xong.
 //! Dừng/mất điện giữa chừng → vùng đích vẫn là vùng trống, chỉ cần chạy lại.
 
-use crate::device::{AlignedBuf, BlockDevice};
+use crate::device::{AlignedBuf, BlockDevice, VolumeLocks};
 use crate::error::{invalid, Error, Result};
 use crate::mover::{Progress, ALIGNMENT, DEFAULT_CHUNK};
 use crate::table::{self, is_mbr_container, PartitionStyle};
@@ -16,6 +16,16 @@ pub struct CopyResult {
     pub offset: u64,
     pub length: u64,
     pub file_system: Option<String>,
+}
+
+/// Khóa volume nguồn để dữ liệu nhất quán. Partition khởi động (ESP, Active) của Windows đang chạy luôn có file mở và
+/// hầu như không bị ghi: không khóa được thì vẫn đọc, và không bao giờ ép dismount.
+pub(crate) fn lock_source(src: &dyn BlockDevice, entry: &table::RawEntry, range: (u64, u64)) -> Result<VolumeLocks> {
+    let system = entry.is_system();
+    match src.lock_volumes(&[range], !system) {
+        Err(_) if system => Ok(Vec::new()),
+        r => r,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -58,6 +68,7 @@ pub fn copy_partition(
     }
     let template = table::read_raw_entry(src, part.slot)?;
     let len = part.length;
+    let _locks = lock_source(src, &template, (src_offset, len))?;
 
     // --- đích ---
     let dst_layout = table::read_layout(dst)?;

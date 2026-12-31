@@ -4,11 +4,14 @@
 //! Mỗi logical có một EBR (1 sector) nằm ngay trước nó, trong vùng extended:
 //!   entry 1: logical (LBA tương đối so với EBR của nó)
 //!   entry 2: liên kết tới EBR kế tiếp (LBA tương đối so với ĐẦU extended)
-//! Ghi: mọi EBR trước, sector 0 (MBR) sau cùng. Dữ liệu partition không bị di chuyển.
+//! Ghi: EBR từ cuối về đầu (đích của liên kết luôn có trước liên kết), sector 0 (MBR) sau cùng.
+//! Đổi điểm đầu extended làm mọi liên kết tương đối đổi theo → không atomic; thao tác dài (di chuyển)
+//! phải giữ ảnh các sector trong journal để ghi lại được, xem [`plan_move`].
 
 use crate::device::BlockDevice;
 use crate::error::{invalid, Error, Result};
-use crate::table::read_sectors;
+use crate::table::{read_sectors, MIB};
+use serde::{Deserialize, Serialize};
 
 const TABLE: usize = 446;
 
@@ -55,6 +58,47 @@ pub struct MbrModel {
     pub ext_slot: Option<usize>,
     /// Sắp theo LBA.
     pub logicals: Vec<Logical>,
+    /// Giữ extended kéo dài ít nhất tới LBA này (vùng trống cuối extended). None = ôm sát logical cuối.
+    pub keep_end: Option<u64>,
+}
+
+/// Một sector của MBR/EBR cần ghi. Lưu được trong journal (dữ liệu dạng hex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectorWrite {
+    pub lba: u64,
+    #[serde(with = "hex")]
+    pub data: Vec<u8>,
+}
+
+pub(crate) mod hex_opt {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Hex(#[serde(with = "super::hex")] Vec<u8>);
+
+    pub fn serialize<S: Serializer>(data: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        data.clone().map(Hex).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        Ok(Option::<Hex>::deserialize(d)?.map(|h| h.0))
+    }
+}
+
+mod hex {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&data.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.len() % 2 != 0 || !s.is_ascii() {
+            return Err(D::Error::custom("chuỗi hex không hợp lệ"));
+        }
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(D::Error::custom)).collect()
+    }
 }
 
 fn u32le(b: &[u8], o: usize) -> u32 {
@@ -105,7 +149,7 @@ pub fn read_model(dev: &dyn BlockDevice) -> Result<MbrModel> {
         Some(ext) => walk(dev, ext.lba, ext.end())?,
         None => Vec::new(),
     };
-    Ok(MbrModel { sector0, primaries, ext_slot, logicals })
+    Ok(MbrModel { sector0, primaries, ext_slot, logicals, keep_end: None })
 }
 
 fn walk(dev: &dyn BlockDevice, ext_start: u64, ext_end: u64) -> Result<Vec<Logical>> {
@@ -139,7 +183,25 @@ fn walk(dev: &dyn BlockDevice, ext_start: u64, ext_end: u64) -> Result<Vec<Logic
 
 /// Ghi lại MBR + chuỗi EBR theo model. Extended tự co/giãn theo các logical; không còn logical → bỏ extended.
 pub fn write_model(dev: &dyn BlockDevice, m: &MbrModel) -> Result<()> {
-    let ss = dev.sector_size() as usize;
+    apply(dev, &render(dev.sector_size() as usize, m)?)?;
+    dev.refresh_os_view()
+}
+
+/// Ghi các sector đã dựng. Phần tử cuối luôn là sector 0. Chạy lại bao nhiêu lần cũng cho cùng kết quả.
+pub fn apply(dev: &dyn BlockDevice, writes: &[SectorWrite]) -> Result<()> {
+    let ss = dev.sector_size() as u64;
+    for w in writes {
+        if w.lba == 0 {
+            dev.flush()?;
+        }
+        dev.write_at(w.lba * ss, &w.data)?;
+    }
+    dev.flush()
+}
+
+/// Kiểm tra model và dựng các sector cần ghi: EBR cuối → đầu, rồi sector 0. Không ghi gì xuống disk.
+pub fn render(ss: usize, m: &MbrModel) -> Result<Vec<SectorWrite>> {
+    let mut out = Vec::new();
     let mut logs = m.logicals.clone();
     logs.sort_by_key(|l| l.lba);
     let mut prim = m.primaries;
@@ -147,7 +209,7 @@ pub fn write_model(dev: &dyn BlockDevice, m: &MbrModel) -> Result<()> {
     match (logs.first(), logs.last()) {
         (Some(first), Some(last)) => {
             let ext_start = first.ebr;
-            let ext_end = last.end();
+            let ext_end = last.end().max(m.keep_end.unwrap_or(0));
             for (i, l) in logs.iter().enumerate() {
                 if l.ebr >= l.lba {
                     return invalid("EBR phải nằm trước partition logical của nó");
@@ -172,7 +234,7 @@ pub fn write_model(dev: &dyn BlockDevice, m: &MbrModel) -> Result<()> {
                 }
             }
 
-            for (i, l) in logs.iter().enumerate() {
+            for (i, l) in logs.iter().enumerate().rev() {
                 let mut sec = vec![0u8; ss];
                 put_entry(&mut sec, 0, l.status, l.ptype, l.lba - l.ebr, l.sectors)?;
                 if let Some(next) = logs.get(i + 1) {
@@ -180,9 +242,8 @@ pub fn write_model(dev: &dyn BlockDevice, m: &MbrModel) -> Result<()> {
                 }
                 sec[510] = 0x55;
                 sec[511] = 0xAA;
-                dev.write_at(l.ebr * ss as u64, &sec)?;
+                out.push(SectorWrite { lba: l.ebr, data: sec });
             }
-            dev.flush()?;
         }
         _ => {
             if let Some(s) = m.ext_slot {
@@ -212,9 +273,106 @@ pub fn write_model(dev: &dyn BlockDevice, m: &MbrModel) -> Result<()> {
     }
     s0[510] = 0x55;
     s0[511] = 0xAA;
-    dev.write_at(0, &s0)?;
-    dev.flush()?;
-    dev.refresh_os_view()
+    out.push(SectorWrite { lba: 0, data: s0 });
+    Ok(out)
+}
+
+/// Các sector bảng phân vùng cho việc di chuyển một logical, tính trước khi copy và lưu trong journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogicalMove {
+    /// CRC sector 0 lúc lập kế hoạch: nhận ra bảng đã bị công cụ khác sửa trước khi resume.
+    pub original_crc: u32,
+    /// Ghi TRƯỚC khi copy: đưa EBR ra khỏi vùng sắp bị ghi đè (rỗng nếu EBR không bị đè).
+    pub pre: Vec<SectorWrite>,
+    /// Ghi SAU khi copy: partition ở vị trí mới.
+    pub post: Vec<SectorWrite>,
+}
+
+impl LogicalMove {
+    /// Sector 0 hiện tại phải là một trong ba trạng thái mà thao tác này có thể để lại.
+    pub fn check_table(&self, dev: &dyn BlockDevice) -> Result<()> {
+        let now = crc32fast::hash(&read_sectors(dev, 0, 1)?);
+        let known = |w: &[SectorWrite]| w.last().is_some_and(|w| crc32fast::hash(&w.data) == now);
+        if now == self.original_crc || known(&self.pre) || known(&self.post) {
+            return Ok(());
+        }
+        invalid("bảng phân vùng đã bị thay đổi sau khi thao tác bị ngắt, dừng để kiểm tra tay")
+    }
+}
+
+/// Chỗ đặt EBR cho logical bắt đầu ở `lba`: giữ khoảng cách cũ (tối đa 1 MiB), không đủ chỗ thì sát ngay trước.
+/// `prev_end` = LBA đầu tiên còn trống phía trước.
+pub fn place_ebr(lba: u64, old_gap: u64, prev_end: u64, ss: u64) -> Result<u64> {
+    let mib = (MIB / ss).max(1);
+    [old_gap.min(mib), 1]
+        .into_iter()
+        .find(|&gap| gap > 0 && lba >= prev_end + gap)
+        .map(|gap| lba - gap)
+        .ok_or_else(|| Error::Invalid("cần ít nhất 1 sector trống ngay trước vị trí mới để đặt EBR".into()))
+}
+
+/// Dựng bảng với vùng trống cuối extended được giữ lại nếu có thể.
+fn render_keeping(ss: usize, m: &mut MbrModel, ext_end: u64) -> Result<Vec<SectorWrite>> {
+    m.keep_end = Some(ext_end);
+    render(ss, m).or_else(|_| {
+        m.keep_end = None;
+        render(ss, m)
+    })
+}
+
+/// Kiểm tra và tính các sector MBR/EBR để dời logical ở `slot` tới `new_lba`.
+/// Extended tự nới ra (hoặc co đầu vào) theo logical, nhưng không được đè lên partition primary.
+pub fn plan_move(dev: &dyn BlockDevice, slot: u32, new_lba: u64) -> Result<LogicalMove> {
+    let ss = dev.sector_size() as usize;
+    let m = read_model(dev)?;
+    let idx = (slot as usize)
+        .checked_sub(4)
+        .filter(|&i| i < m.logicals.len())
+        .ok_or_else(|| Error::Invalid(format!("không có partition logical ở slot {slot}")))?;
+    let cur = m.logicals[idx];
+    let ext = m.ext_slot.and_then(|s| m.primaries[s]).ok_or_else(|| Error::BadTable("mất extended".into()))?;
+    let new_end = new_lba + cur.sectors;
+
+    // (đầu, cuối, EBR) của mọi partition khác
+    let mut prev_end = 1u64;
+    let others = m.logicals.iter().enumerate().filter(|(i, _)| *i != idx).map(|(_, l)| (l.lba, l.end(), Some(l.ebr)));
+    let primaries = m.primaries.iter().enumerate().filter(|(i, _)| Some(*i) != m.ext_slot);
+    for (lba, end, ebr) in others.chain(primaries.filter_map(|(_, p)| p.map(|p| (p.lba, p.end(), None)))) {
+        if new_lba < end && lba < new_end {
+            return invalid("vị trí mới chồng lên partition khác");
+        }
+        if ebr.is_some_and(|e| e >= new_lba && e < new_end) {
+            return invalid("vị trí mới đè lên EBR của partition logical phía sau (chừa 1 MiB trước partition đó)");
+        }
+        if end <= new_lba {
+            prev_end = prev_end.max(end);
+        }
+    }
+    let ebr = place_ebr(new_lba, cur.lba - cur.ebr, prev_end, ss as u64)?;
+
+    let with = |ebr: u64, lba: u64| {
+        let mut n = m.clone();
+        n.logicals[idx] = Logical { ebr, lba, ..cur };
+        n.logicals.sort_by_key(|l| l.lba);
+        render_keeping(ss, &mut n, ext.end())
+    };
+    let post = with(ebr, new_lba)?;
+    // Copy sẽ đè lên chính EBR của partition này → chuyển EBR tới chỗ mới trước
+    let pre = if cur.ebr >= new_lba && cur.ebr < new_end { with(ebr, cur.lba)? } else { Vec::new() };
+    Ok(LogicalMove { original_crc: crc32fast::hash(&m.sector0), pre, post })
+}
+
+/// Đổi độ dài logical ở `slot` (giữ điểm bắt đầu). Extended nới theo nếu cần. Caller validate chồng lấn.
+pub fn set_logical_sectors(dev: &dyn BlockDevice, slot: u32, sectors: u64) -> Result<()> {
+    let mut m = read_model(dev)?;
+    let ext_end = m.ext_slot.and_then(|s| m.primaries[s]).map_or(0, |e| e.end());
+    let l = (slot as usize)
+        .checked_sub(4)
+        .and_then(|i| m.logicals.get_mut(i))
+        .ok_or_else(|| Error::Invalid(format!("không có partition logical ở slot {slot}")))?;
+    l.sectors = sectors;
+    apply(dev, &render_keeping(dev.sector_size() as usize, &mut m, ext_end)?)
 }
 
 fn sector_free(m: &MbrModel, lba: u64, skip_primary: Option<usize>) -> bool {

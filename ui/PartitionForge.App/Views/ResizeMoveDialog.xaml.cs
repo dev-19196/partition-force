@@ -21,6 +21,7 @@ public partial class ResizeMoveDialog : Window
     private readonly bool _canMove;
     private readonly ulong _origOffset, _origSize;
     private readonly ulong _initBefore, _initSize;
+    private readonly FatLimits? _fat;
 
     private ulong _before, _size;
     private ulong _dragBefore, _dragSize;
@@ -30,9 +31,10 @@ public partial class ResizeMoveDialog : Window
     private ulong After => _totalMiB - _before - _size;
 
     private ResizeMoveDialog(string display, ulong lo, ulong hi, ulong offset, ulong size,
-        ulong minSize, bool canMove, string? moveBlockedReason, string? note)
+        ulong minSize, bool canMove, string? moveBlockedReason, string? note, FatLimits? fat)
     {
         InitializeComponent();
+        _fat = fat;
         _origOffset = offset;
         _origSize = size;
         _canMove = canMove;
@@ -66,9 +68,9 @@ public partial class ResizeMoveDialog : Window
     public ResizeMoveResult? Result { get; private set; }
 
     public static ResizeMoveResult? Ask(string display, ulong lo, ulong hi, ulong offset, ulong size,
-        ulong minSize, bool canMove, string? moveBlockedReason, string? note = null)
+        ulong minSize, bool canMove, string? moveBlockedReason, string? note = null, FatLimits? fat = null)
     {
-        var dlg = new ResizeMoveDialog(display, lo, hi, offset, size, minSize, canMove, moveBlockedReason, note)
+        var dlg = new ResizeMoveDialog(display, lo, hi, offset, size, minSize, canMove, moveBlockedReason, note, fat)
         {
             Owner = Application.Current.MainWindow,
         };
@@ -112,13 +114,17 @@ public partial class ResizeMoveDialog : Window
         var (offset, size) = Compute();
         bool moving = offset != _origOffset;
         bool resizing = size != _origSize;
+        string how = _fat is null ? "Windows"
+            : _fat.InPlace(size) ? "sửa bảng FAT"
+            : size < _origSize ? "dời file ở cuối ổ vào chỗ trống, có journal"
+            : "tạo bảng FAT lớn hơn, có journal";
         PlanText.Text = (moving, resizing) switch
         {
             (false, false) => "Không có thay đổi.",
-            (false, true) => size > _origSize ? "Sẽ thực hiện: mở rộng (Windows)." : "Sẽ thực hiện: thu nhỏ (Windows).",
+            (false, true) => size > _origSize ? $"Sẽ thực hiện: mở rộng ({how})." : $"Sẽ thực hiện: thu nhỏ ({how}).",
             (true, false) => "Sẽ thực hiện: di chuyển (ghi sector trực tiếp, có journal).",
-            (true, true) when size < _origSize => "Sẽ thực hiện: 1) thu nhỏ (Windows) → 2) di chuyển (ghi sector).",
-            _ => "Sẽ thực hiện: 1) di chuyển (ghi sector) → 2) mở rộng (Windows).",
+            (true, true) when size < _origSize => $"Sẽ thực hiện: 1) thu nhỏ ({how}) → 2) di chuyển (ghi sector).",
+            _ => $"Sẽ thực hiện: 1) di chuyển (ghi sector) → 2) mở rộng ({how}).",
         };
         OkButton.IsEnabled = moving || resizing;
     }

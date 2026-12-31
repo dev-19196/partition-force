@@ -1,5 +1,6 @@
 core/target/
 **/bin/
+!core/src/bin/
 **/obj/
 .vs/
 *.user

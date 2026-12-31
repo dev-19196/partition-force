@@ -29,6 +29,9 @@ pub struct PartitionEntry {
     /// Partition logical trong extended (MBR). Slot = 4 + chỉ số.
     #[serde(default)]
     pub logical: bool,
+    /// Logical: byte offset của EBR mô tả nó.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ebr_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +199,7 @@ fn read_gpt(dev: &dyn BlockDevice) -> Result<DiskLayout> {
             unique_id: Some(guid_to_string(&e[16..32])),
             name: String::from_utf16_lossy(&name_u16),
             logical: false,
+            ebr_offset: None,
         });
     }
 
@@ -208,6 +212,56 @@ fn read_gpt(dev: &dyn BlockDevice) -> Result<DiskLayout> {
         usable_end: (h.last_usable + 1) * ss,
         partitions,
     })
+}
+
+/// Vùng `(offset, độ dài)` byte của header và mảng entry, cả bản chính lẫn bản backup. Luôn nằm ngoài vùng đặt partition.
+pub fn gpt_areas(dev: &dyn BlockDevice) -> Result<Vec<(u64, u64)>> {
+    let ss = dev.sector_size() as u64;
+    let primary = parse_gpt_header(&read_sectors(dev, 1, 1)?)?;
+    let mut headers = vec![(1, primary)];
+    // Bản backup hỏng thì không biết mảng entry của nó ở đâu: bỏ qua
+    let alt = headers[0].1.alt_lba;
+    if let Ok(h) = read_sectors(dev, alt, 1).and_then(|s| parse_gpt_header(&s)) {
+        headers.push((alt, h));
+    }
+    Ok(headers
+        .iter()
+        .flat_map(|(lba, h)| [(lba * ss, ss), (h.entries_lba * ss, entries_sectors(dev, h) * ss)])
+        .collect())
+}
+
+/// Mất điện giữa lúc ghi mảng entry và header của GPT chính → CRC lệch, bảng không đọc được.
+/// Bản backup luôn được ghi xong trước, nên chép lại từ đó. Không làm gì nếu bảng chính còn tốt (hoặc disk MBR).
+pub fn repair_gpt(dev: &dyn BlockDevice) -> Result<()> {
+    if !mbr_entries(&read_sectors(dev, 0, 1)?).iter().any(|e| e.ptype == 0xEE) {
+        return Ok(());
+    }
+    let hsec = read_sectors(dev, 1, 1)?;
+    let h = parse_gpt_header(&hsec)?;
+    if read_gpt_entries(dev, &h, &hsec).is_ok() {
+        return Ok(());
+    }
+    let bsec = read_sectors(dev, h.alt_lba, 1)?;
+    let backup = parse_gpt_header(&bsec)?;
+    if backup.disk_guid != h.disk_guid {
+        return Err(Error::BadTable("GPT backup không cùng disk với GPT chính".into()));
+    }
+    let ents = read_gpt_entries(dev, &backup, &bsec)?;
+    write_gpt_copy(dev, 1, &ents)?;
+    dev.flush()
+}
+
+/// Kiểu bảng + id disk, không đọc danh sách partition: dùng được cả khi chuỗi EBR đang ghi dở (resume).
+pub fn read_identity(dev: &dyn BlockDevice) -> Result<(PartitionStyle, String)> {
+    let mbr = read_sectors(dev, 0, 1)?;
+    if mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return Err(Error::BadTable("không có chữ ký 0x55AA ở sector 0 (disk RAW?)".into()));
+    }
+    if mbr_entries(&mbr).iter().any(|e| e.ptype == 0xEE) {
+        let h = parse_gpt_header(&read_sectors(dev, 1, 1)?)?;
+        return Ok((PartitionStyle::Gpt, guid_to_string(&h.disk_guid)));
+    }
+    Ok((PartitionStyle::Mbr, format!("{:08X}", u32le(&mbr, 440))))
 }
 
 /// Đọc bảng phân vùng. Disk có MBR bảo vệ (type 0xEE) được đọc như GPT.
@@ -234,6 +288,7 @@ pub fn read_layout(dev: &dyn BlockDevice) -> Result<DiskLayout> {
             unique_id: None,
             name: String::new(),
             logical: false,
+            ebr_offset: None,
         })
         .collect();
     if entries.iter().any(|e| crate::ebr::is_container(e.ptype) && e.sectors != 0) {
@@ -246,6 +301,7 @@ pub fn read_layout(dev: &dyn BlockDevice) -> Result<DiskLayout> {
             unique_id: None,
             name: String::new(),
             logical: true,
+            ebr_offset: Some(l.ebr * ss),
         }));
     }
 
@@ -353,6 +409,13 @@ pub struct RawEntry {
 impl RawEntry {
     fn gpt_type(&self) -> [u8; 16] {
         self.bytes[0..16].try_into().unwrap()
+    }
+    /// Partition chứa boot loader: ESP, hoặc partition Active trên MBR.
+    pub fn is_system(&self) -> bool {
+        match self.style {
+            PartitionStyle::Gpt => self.gpt_type() == GUID_EFI_SYSTEM,
+            PartitionStyle::Mbr => self.bytes[0] == 0x80 || self.bytes[4] == 0xEF,
+        }
     }
     pub fn gpt_unique(&self) -> Option<[u8; 16]> {
         (self.style == PartitionStyle::Gpt).then(|| self.bytes[16..32].try_into().unwrap())
@@ -624,7 +687,7 @@ pub fn mbr_entry_from(template: &RawEntry, fs: Option<&str>, lba: u32, sectors: 
     Ok(e)
 }
 
-/// Đổi độ dài partition ở `slot` (giữ điểm bắt đầu). MBR primary hoặc GPT. Caller validate chồng lấn.
+/// Đổi độ dài partition ở `slot` (giữ điểm bắt đầu). Caller validate chồng lấn.
 pub fn set_partition_length(dev: &dyn BlockDevice, slot: u32, new_length: u64) -> Result<()> {
     let ss = dev.sector_size() as u64;
     if new_length % ss != 0 || new_length == 0 {
@@ -645,7 +708,7 @@ pub fn set_partition_length(dev: &dyn BlockDevice, slot: u32, new_length: u64) -
         write_gpt_copy(dev, 1, &ents)?;
     } else {
         if slot > 3 {
-            return Err(Error::Unsupported("đổi kích thước partition logical".into()));
+            return crate::ebr::set_logical_sectors(dev, slot, new_length / ss);
         }
         let n = u32::try_from(new_length / ss).map_err(|_| Error::Invalid("vượt giới hạn MBR".into()))?;
         put_u32(&mut mbr, MBR_TABLE + slot as usize * 16 + 12, n);

@@ -29,11 +29,14 @@ public sealed class SetLabelOperation(uint diskNumber, ulong offset, string disp
     }
 }
 
-/// <summary>Đổi hoặc gỡ ký tự ổ. Chỉ chạy trong Windows (ký tự ổ không có nghĩa trong WinPE).</summary>
+/// <summary>
+/// Đổi hoặc gỡ ký tự ổ. Trong WinPE: sửa ánh xạ ký tự ổ trong registry của Windows đang tắt, có hiệu lực khi khởi động lại.
+/// </summary>
 public sealed class ChangeLetterOperation(uint diskNumber, ulong offset, string display, char? oldLetter, char? newLetter)
     : PendingOperation
 {
     public override uint DiskNumber => diskNumber;
+    public override bool SupportsPreOS => true;
     public override string Title => newLetter is { } n
         ? $"Đổi ký tự {display} {At(offset)}: {(oldLetter is { } o ? $"{o}:" : "(không)")} → {n}:"
         : $"Gỡ ký tự ổ {oldLetter}: của {display}";
@@ -49,7 +52,8 @@ public sealed class ChangeLetterOperation(uint diskNumber, ulong offset, string 
         Affected = new AffectedRange(diskNumber, p.Offset, p.End);
     }
 
-    public override PlanStep ToPlanStep(string diskId) => throw new NotSupportedException();
+    public override PlanStep ToPlanStep(string diskId) =>
+        new("letter", diskId, offset, Title: Title, Letter: newLetter is { } n ? char.ToUpperInvariant(n).ToString() : null);
 
     protected override void Execute(OperationContext ctx, IProgress<double> progress, CancellationToken ct)
     {
@@ -167,6 +171,7 @@ public sealed class ToggleLogicalOperation(DiskInfo disk, ulong offset, string d
             Require(primaries < 4, "MBR đã đủ 4 entry primary (gồm extended).");
         }
         p.IsLogical = toLogical;
+        p.EbrGap = toLogical ? layout.SectorSize : 0; // core đặt EBR ở sector ngay trước
         p.IsChanged = true;
         layout.RecomputeExtended();
         Affected = new AffectedRange(disk.Number, 0, Bytes.MiB); // chỉ sửa MBR/EBR (sector nằm ngoài volume)

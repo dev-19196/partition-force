@@ -3,8 +3,12 @@
 //! Thứ tự an toàn: copy dữ liệu TRƯỚC, ghi bảng phân vùng SAU CÙNG (sector 0 ghi cuối).
 //! Bị ngắt giữa chừng → disk đích vẫn không có bảng hợp lệ → chạy lại từ đầu.
 //! Disk đích phải không có partition nào (RAW hoặc bảng rỗng). Nguồn chỉ đọc.
+//!
+//! MBR có logical: chỉ ánh xạ các partition thật (không ánh xạ vỏ extended); extended và chuỗi EBR được dựng mới.
+//! Extended đích kéo dài tới partition primary kế tiếp hoặc cuối disk, để logical cuối còn mở rộng được.
 
 use crate::device::{AlignedBuf, BlockDevice};
+use crate::ebr::{self, Logical, MbrModel, MbrSlot};
 use crate::error::{invalid, Error, Result};
 use crate::mover::{Progress, ALIGNMENT, DEFAULT_CHUNK};
 use crate::table::{self, is_mbr_container, DiskLayout, PartitionStyle};
@@ -75,15 +79,20 @@ pub fn clone_disk(
         PartitionStyle::Gpt => table::new_gpt_usable(dst),
         PartitionStyle::Mbr => table::new_mbr_usable(dst),
     };
-    if style == PartitionStyle::Mbr && maps.len() > 4 {
-        return invalid("MBR tối đa 4 partition");
-    }
+    // Khoảng cách EBR → dữ liệu của từng logical ở nguồn (byte), để giữ nguyên ở đích
+    let src_model = (style == PartitionStyle::Mbr).then(|| ebr::read_model(src)).transpose()?;
+    let ebr_gap = |offset: u64| {
+        let logicals = src_model.iter().flat_map(|m| &m.logicals);
+        logicals.filter(|l| l.lba * ss == offset).map(|l| l.lba - l.ebr).next()
+    };
 
     struct Item {
         src_offset: u64,
         dst_offset: u64,
         length: u64,
         template: table::RawEntry,
+        /// Logical: khoảng cách (sector) từ EBR tới partition ở nguồn.
+        ebr_gap: Option<u64>,
     }
     let mut items = Vec::with_capacity(maps.len());
     for m in maps {
@@ -93,7 +102,7 @@ pub fn clone_disk(
             .find(|p| p.offset == m.src_offset)
             .ok_or_else(|| Error::Invalid(format!("nguồn: không có partition tại byte {}", m.src_offset)))?;
         if style == PartitionStyle::Mbr && is_mbr_container(&p.type_id) {
-            return Err(Error::Unsupported("clone disk MBR có extended partition".into()));
+            return invalid("không ánh xạ vỏ extended — chỉ ánh xạ các partition logical bên trong");
         }
         if items.iter().any(|i: &Item| i.src_offset == m.src_offset) {
             return invalid(format!("partition tại {} được ánh xạ hai lần", m.src_offset));
@@ -109,12 +118,20 @@ pub fn clone_disk(
             dst_offset: m.dst_offset,
             length: p.length,
             template: table::read_raw_entry(src, p.slot)?,
+            ebr_gap: if p.logical { ebr_gap(p.offset) } else { None },
         });
     }
     items.sort_by_key(|i| i.dst_offset);
     for w in items.windows(2) {
         if w[0].dst_offset + w[0].length > w[1].dst_offset {
             return invalid("các partition đích chồng lên nhau");
+        }
+    }
+
+    if style == PartitionStyle::Mbr {
+        let logical = items.iter().filter(|i| i.ebr_gap.is_some()).count();
+        if items.len() - logical + logical.min(1) > 4 {
+            return invalid("MBR tối đa 4 partition primary (gồm extended)");
         }
     }
 
@@ -127,6 +144,57 @@ pub fn clone_disk(
         ),
         PartitionStyle::Gpt => None,
     };
+
+    // Dựng và kiểm tra trước bảng có logical: lỗi bố cục phải lộ ra trước khi copy hàng trăm GB
+    let has_logical = items.iter().any(|i| i.ebr_gap.is_some());
+    let logical_table = if has_logical {
+        let sectors = |b: u64| b / ss;
+        let boot = table::read_sectors(src, 0, 1)?;
+        let mut m = MbrModel {
+            sector0: vec![0u8; ss as usize],
+            primaries: [None; 4],
+            ext_slot: None,
+            logicals: vec![],
+            keep_end: None,
+        };
+        m.sector0[..440].copy_from_slice(&boot[..440]);
+        m.sector0[440..444].copy_from_slice(&mbr_sig.unwrap().to_le_bytes());
+        let mut slot = 0;
+        let mut prev_end = 1u64;
+        for it in &items {
+            let (status, ptype) = (it.template.bytes[0], it.template.bytes[4]);
+            let (lba, n) = (sectors(it.dst_offset), sectors(it.length));
+            match it.ebr_gap {
+                Some(gap) => {
+                    // vỏ extended nằm đúng thứ tự vị trí của logical đầu tiên
+                    if m.ext_slot.is_none() {
+                        m.ext_slot = Some(slot);
+                        slot += 1;
+                    }
+                    let ebr = ebr::place_ebr(lba, gap, prev_end, ss)?;
+                    m.logicals.push(Logical { ebr, status, ptype, lba, sectors: n });
+                }
+                None => {
+                    m.primaries[slot] = Some(MbrSlot { status, ptype, lba, sectors: n });
+                    slot += 1;
+                }
+            }
+            prev_end = lba + n;
+        }
+        let last = m.logicals.last().map_or(0, |l| l.end());
+        let next = items.iter().filter(|i| i.ebr_gap.is_none()).map(|i| sectors(i.dst_offset)).filter(|&o| o >= last).min();
+        m.keep_end = Some(next.unwrap_or(sectors(u_end / ALIGNMENT * ALIGNMENT)));
+        ebr::render(ss as usize, &m)?
+    } else {
+        vec![]
+    };
+
+    // Đích đang trống nhưng Windows có thể còn giữ volume cũ; nguồn phải đứng yên trong lúc đọc
+    let _dst_locks = dst.lock_volumes(&[(0, dst.size())], true)?;
+    let mut _src_locks = Vec::new();
+    for it in &items {
+        _src_locks.push(crate::copier::lock_source(src, &it.template, (it.src_offset, it.length))?);
+    }
 
     // --- copy dữ liệu ---
     let total: u64 = items.iter().map(|i| i.length).sum();
@@ -181,6 +249,9 @@ pub fn clone_disk(
                 })
                 .collect();
             table::write_new_gpt(dst, disk_guid.unwrap(), &entries)?;
+        }
+        PartitionStyle::Mbr if has_logical => {
+            ebr::apply(dst, &logical_table)?;
         }
         PartitionStyle::Mbr => {
             let boot = table::read_sectors(src, 0, 1)?;

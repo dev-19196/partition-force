@@ -17,6 +17,10 @@ uuid = { version = "1.29.3", features = ["v4"] }
 [dev-dependencies]
 tempfile = "3"
 
+# Test mất điện chạy hàng trăm lượt trên image vài chục MB: không tối ưu thì chậm gấp nhiều lần
+[profile.test]
+opt-level = 1
+
 [profile.release]
 lto = true
 codegen-units = 1

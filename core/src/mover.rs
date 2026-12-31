@@ -8,9 +8,14 @@
 //! - Nếu khoảng dời < chunk: chunk được ghi ra file stage (fsync) trước khi ghi đè,
 //!   resume sẽ lấy dữ liệu từ stage.
 //! - Journal được ghi atomic (tmp + rename) sau mỗi chunk.
-//! - Journal PHẢI nằm trên disk khác disk đang thao tác.
+//! - Journal PHẢI nằm ngoài vùng bị di chuyển.
+//! - Trong lúc di chuyển, sector đầu ở vị trí cũ bị xóa (bản gốc giữ trong journal). Trạng thái Offline của Windows
+//!   không còn sau khi khởi động lại: nếu file system dở dang mount được, NTFS sẽ ghi vào nó trước khi kịp resume.
+//! - Partition logical (MBR): các sector EBR/MBR cần ghi được tính trước và lưu trong journal, vì chuỗi EBR
+//!   có thể không đọc được khi đang ghi dở.
 
 use crate::device::{AlignedBuf, BlockDevice};
+use crate::ebr::{self, LogicalMove};
 use crate::error::{invalid, Error, Result};
 use crate::table::{self, is_mbr_container, DiskLayout, PartitionStyle, MIB};
 use serde::{Deserialize, Serialize};
@@ -20,11 +25,14 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CHUNK: u64 = 8 * MIB;
 pub const ALIGNMENT: u64 = MIB;
-const JOURNAL_VERSION: u32 = 1;
+/// 2 = có `boot` và `logical`. Journal version 1 (không có hai trường này) vẫn resume được.
+const JOURNAL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
+    /// Đang xóa sector đầu ở vị trí cũ; logical: chuyển EBR ra khỏi vùng sắp bị ghi đè.
+    Preparing,
     Copying,
     UpdatingTable,
 }
@@ -46,6 +54,12 @@ pub struct Journal {
     pub done: u64,
     /// Vị trí (tương đối trong partition) của chunk đang nằm trong file stage.
     pub staged: Option<u64>,
+    /// Sector đầu gốc của partition. Trên disk sector này bị xóa trong lúc di chuyển, được trả lại khi chép tới vị trí mới.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ebr::hex_opt")]
+    pub boot: Option<Vec<u8>>,
+    /// Chỉ có khi di chuyển partition logical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical: Option<LogicalMove>,
 }
 
 impl Journal {
@@ -54,6 +68,10 @@ impl Journal {
     }
     fn shift(&self) -> u64 {
         self.old_offset.abs_diff(self.new_offset)
+    }
+    /// Vùng cũ và vùng mới của partition.
+    fn ranges(&self) -> [(u64, u64); 2] {
+        [(self.old_offset, self.length), (self.new_offset, self.length)]
     }
     fn needs_stage(&self) -> bool {
         self.shift() < self.chunk
@@ -73,16 +91,44 @@ fn stage_path(journal: &Path) -> PathBuf {
 }
 
 fn save_journal(path: &Path, j: &Journal) -> Result<()> {
+    save_json(path, j)
+}
+
+/// Đổi tên và ép việc đổi tên xuống disk.
+///
+/// NTFS chỉ ghi việc đổi tên vào bộ đệm của nhật ký hệ thống file. Không ép thì mất điện làm journal lùi về bản trước
+/// (hoặc biến mất) trong khi disk đã bị ghi tiếp theo journal mới, và phần nguồn bị ghi đè không lấy lại được.
+fn rename_durable(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(windows)]
+    crate::win::rename_write_through(from, to)?;
+    #[cfg(not(windows))]
+    fs::rename(from, to)?;
+    OpenOptions::new().write(true).open(to)?.sync_all()?;
+    Ok(())
+}
+
+/// Xóa journal sao cho mất điện ngay sau đó không làm nó hiện lại: đổi sang tên không ai đọc (bền) rồi mới xóa.
+/// Journal cũ hiện lại mà được chạy tiếp thì sẽ ghi đè lên file system đã dùng tiếp từ đó.
+pub(crate) fn remove_journal(path: &Path) -> Result<()> {
+    let mut done = path.as_os_str().to_owned();
+    done.push(".done");
+    let done = PathBuf::from(done);
+    rename_durable(path, &done)?;
+    let _ = fs::remove_file(done);
+    Ok(())
+}
+
+/// Ghi JSON atomic và bền: file tạm + fsync + đổi tên + fsync.
+pub(crate) fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     {
         let mut f = File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(j)?)?;
+        f.write_all(&serde_json::to_vec_pretty(value)?)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    rename_durable(&tmp, path)
 }
 
 /// Đọc journal dở dang (nếu có).
@@ -90,7 +136,7 @@ pub fn load_journal(path: &Path) -> Result<Option<Journal>> {
     match fs::read(path) {
         Ok(bytes) => {
             let j: Journal = serde_json::from_slice(&bytes)?;
-            if j.version != JOURNAL_VERSION {
+            if !(1..=JOURNAL_VERSION).contains(&j.version) {
                 return Err(Error::Unsupported(format!("journal version {}", j.version)));
             }
             Ok(Some(j))
@@ -127,16 +173,22 @@ fn read_stage(path: &Path, expect_pos: u64, buf: &mut AlignedBuf) -> Result<usiz
     Ok(len)
 }
 
-/// Kiểm tra yêu cầu di chuyển trên layout hiện tại.
+/// Kiểm tra đầy đủ trên disk (gồm cả chỗ đặt EBR nếu là logical). Không ghi gì.
+pub fn validate_on_disk(dev: &dyn BlockDevice, slot: u32, new_offset: u64) -> Result<()> {
+    let layout = table::read_layout(dev)?;
+    if validate_move(&layout, slot, new_offset)?.logical {
+        ebr::plan_move(dev, slot, new_offset / dev.sector_size() as u64)?;
+    }
+    Ok(())
+}
+
+/// Kiểm tra yêu cầu di chuyển trên layout hiện tại. Logical cần thêm [`ebr::plan_move`].
 pub fn validate_move(layout: &DiskLayout, slot: u32, new_offset: u64) -> Result<&table::PartitionEntry> {
     let p = layout
         .find_slot(slot)
         .ok_or_else(|| Error::Invalid(format!("không có partition ở slot {slot}")))?;
     if layout.style == PartitionStyle::Mbr && is_mbr_container(&p.type_id) {
         return Err(Error::Unsupported("di chuyển extended partition (MBR)".into()));
-    }
-    if p.logical {
-        return Err(Error::Unsupported("di chuyển partition logical — đổi sang primary trước".into()));
     }
     if new_offset % ALIGNMENT != 0 {
         return invalid("offset mới phải căn 1 MiB");
@@ -150,7 +202,8 @@ pub fn validate_move(layout: &DiskLayout, slot: u32, new_offset: u64) -> Result<
     if new_offset < layout.usable_start || new_end > layout.usable_end {
         return invalid("vị trí mới nằm ngoài vùng usable của disk");
     }
-    for o in layout.partitions.iter().filter(|o| o.slot != slot) {
+    // Logical nằm trong extended: vỏ extended tự co giãn theo, không tính là vật cản
+    for o in layout.partitions.iter().filter(|o| o.slot != slot && !(p.logical && is_mbr_container(&o.type_id))) {
         let (s, e) = (o.offset, o.offset + o.length);
         if new_offset < e && s < new_end {
             return invalid(format!("vị trí mới chồng lên partition slot {}", o.slot));
@@ -180,6 +233,8 @@ pub fn move_partition(
     }
     let layout = table::read_layout(dev)?;
     let p = validate_move(&layout, slot, new_offset)?;
+    let logical = if p.logical { Some(ebr::plan_move(dev, slot, new_offset / ss)?) } else { None };
+
 
     let j = Journal {
         version: JOURNAL_VERSION,
@@ -191,10 +246,17 @@ pub fn move_partition(
         new_offset,
         length: p.length,
         chunk,
-        phase: Phase::Copying,
+        phase: Phase::Preparing,
         done: 0,
         staged: None,
+        boot: None,
+        logical,
     };
+    let _locks = dev.lock_volumes(&j.ranges(), true)?;
+    // Đọc lại sau khi dismount: Windows vừa ghi nốt cache xuống disk
+    let mut boot = vec![0u8; ss as usize];
+    dev.read_at(j.old_offset, &mut boot)?;
+    let j = Journal { boot: Some(boot), ..j };
     save_journal(journal_path, &j)?;
     run(dev, j, journal_path, progress)
 }
@@ -202,16 +264,33 @@ pub fn move_partition(
 /// Tiếp tục thao tác dở dang từ journal.
 pub fn resume(dev: &dyn BlockDevice, journal_path: &Path, progress: Progress) -> Result<()> {
     let j = load_journal(journal_path)?.ok_or_else(|| Error::Invalid("không có journal".into()))?;
-    let layout = table::read_layout(dev)?;
-    if layout.disk_id != j.disk_id || layout.style != j.style {
-        return invalid(format!("disk không khớp journal (disk_id {} ≠ {})", layout.disk_id, j.disk_id));
+    let (style, disk_id) = table::read_identity(dev)?;
+    if disk_id != j.disk_id || style != j.style {
+        return invalid(format!("disk không khớp journal (disk_id {disk_id} ≠ {})", j.disk_id));
     }
+    if let Some(l) = &j.logical {
+        l.check_table(dev)?;
+    }
+    let _locks = dev.lock_volumes(&j.ranges(), true)?;
+    table::repair_gpt(dev)?;
     run(dev, j, journal_path, progress)
 }
 
 fn run(dev: &dyn BlockDevice, mut j: Journal, journal_path: &Path, progress: Progress) -> Result<()> {
     let stage = stage_path(journal_path);
     let mut buf = AlignedBuf::new(j.chunk as usize);
+
+    if j.phase == Phase::Preparing {
+        if let Some(l) = &j.logical {
+            ebr::apply(dev, &l.pre)?;
+        }
+        if let Some(b) = &j.boot {
+            dev.write_at(j.old_offset, &vec![0u8; b.len()])?;
+            dev.flush()?;
+        }
+        j.phase = Phase::Copying;
+        save_journal(journal_path, &j)?;
+    }
 
     if j.phase == Phase::Copying {
         // 1) chunk đang stage dở → ghi lại từ stage
@@ -232,6 +311,9 @@ fn run(dev: &dyn BlockDevice, mut j: Journal, journal_path: &Path, progress: Pro
             let (pos, c) = j.next_chunk();
             let data = &mut buf[..c as usize];
             dev.read_at(j.old_offset + pos, data)?;
+            if let (0, Some(b)) = (pos, &j.boot) {
+                data[..b.len()].copy_from_slice(b);
+            }
 
             if j.needs_stage() {
                 write_stage(&stage, pos, data)?;
@@ -251,19 +333,23 @@ fn run(dev: &dyn BlockDevice, mut j: Journal, journal_path: &Path, progress: Pro
     }
 
     // 3) cập nhật bảng phân vùng (idempotent)
-    let layout = table::read_layout(dev)?;
-    let cur = layout
-        .find_slot(j.slot)
-        .ok_or_else(|| Error::Invalid(format!("slot {} biến mất khỏi bảng", j.slot)))?;
-    if cur.offset == j.old_offset {
-        table::set_partition_start(dev, j.slot, j.new_offset)?;
-    } else if cur.offset != j.new_offset {
-        return invalid(format!("partition slot {} ở offset lạ {}, dừng để kiểm tra tay", j.slot, cur.offset));
+    if let Some(l) = &j.logical {
+        ebr::apply(dev, &l.post)?;
+    } else {
+        let layout = table::read_layout(dev)?;
+        let cur = layout
+            .find_slot(j.slot)
+            .ok_or_else(|| Error::Invalid(format!("slot {} biến mất khỏi bảng", j.slot)))?;
+        if cur.offset == j.old_offset {
+            table::set_partition_start(dev, j.slot, j.new_offset)?;
+        } else if cur.offset != j.new_offset {
+            return invalid(format!("partition slot {} ở offset lạ {}, dừng để kiểm tra tay", j.slot, cur.offset));
+        }
     }
     dev.refresh_os_view()?;
     progress(j.length, j.length);
 
+    remove_journal(journal_path)?;
     let _ = fs::remove_file(&stage);
-    fs::remove_file(journal_path)?;
     Ok(())
 }

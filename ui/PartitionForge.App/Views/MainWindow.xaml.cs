@@ -12,6 +12,10 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        // Màn hình nhỏ hoặc phóng chữ lớn: cửa sổ rộng hơn vùng làm việc sẽ bị khuất thanh tiêu đề
+        var area = SystemParameters.WorkArea;
+        (MinWidth, MinHeight) = (Math.Min(MinWidth, area.Width), Math.Min(MinHeight, area.Height));
+        (Width, Height) = (Math.Min(Width, area.Width), Math.Min(Height, area.Height));
         DataContext = _vm;
         SourceInitialized += (_, _) => Theme.ApplyTitleBar(this);
         Loaded += async (_, _) => await _vm.InitializeAsync();

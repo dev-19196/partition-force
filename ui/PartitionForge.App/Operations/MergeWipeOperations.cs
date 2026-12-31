@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using PartitionForge.Models;
+using PartitionForge.Services;
 
 namespace PartitionForge.Operations;
 
@@ -20,6 +21,7 @@ public sealed class MergePartitionOperation(
     private ulong _targetSize;
 
     public override uint DiskNumber => diskNumber;
+    public override bool SupportsPreOS => true;
     public override string Title => $"Gộp {_bDisplay} vào {_aDisplay}\\{folderName} (Disk {diskNumber})";
 
     public override void Project(VirtualDisk layout)
@@ -50,7 +52,8 @@ public sealed class MergePartitionOperation(
         pa.IsChanged = true;
     }
 
-    public override PlanStep ToPlanStep(string diskId) => throw new NotSupportedException();
+    public override PlanStep ToPlanStep(string diskId) =>
+        new("merge", diskId, _aOffset, Size: _targetSize, Title: Title, SourceOffset: _bOffset, Folder: folderName);
 
     protected override void Execute(OperationContext ctx, IProgress<double> progress, CancellationToken ct)
     {
@@ -89,6 +92,8 @@ public sealed class MergePartitionOperation(
             foreach (var line in output.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).TakeLast(8))
                 ctx.Log("  " + line);
         }
+        // Bản chép phải nằm trên disk trước khi bản gốc bị xóa
+        Durable.FlushVolume(ra.DriveLetter!.Value);
         progress.Report(0.8);
 
         // 2) xóa B rồi 3) mở rộng A tới hết vùng trống vừa có
@@ -111,6 +116,7 @@ public sealed class WipeOperation(DiskInfo disk, ulong? offset, ulong length, st
 {
     public bool WholeDisk => offset is null;
     public override bool IsRawWrite => true;
+    public override bool SupportsPreOS => true;
     public override bool ExclusiveOnDisk => WholeDisk;
     public override uint DiskNumber => disk.Number;
 
@@ -142,7 +148,8 @@ public sealed class WipeOperation(DiskInfo disk, ulong? offset, ulong length, st
         Affected = new AffectedRange(disk.Number, p.Offset, p.End);
     }
 
-    public override PlanStep ToPlanStep(string diskId) => throw new NotSupportedException();
+    public override PlanStep ToPlanStep(string diskId) =>
+        new("wipe", diskId, offset ?? 0, Size: length, Title: Title, Value: WholeDisk, Mode: mode);
 
     protected override void Execute(OperationContext ctx, IProgress<double> progress, CancellationToken ct)
     {
@@ -168,20 +175,7 @@ public sealed class WipeOperation(DiskInfo disk, ulong? offset, ulong length, st
         Require(!real.IsProtected, "Không xóa sạch partition hệ thống/boot.");
         Require(real.Size == length, "Partition đã đổi kích thước so với lúc lên lịch.");
         if (real.DriveLetter is { } l) ctx.Storage.RemoveLetter(disk.Number, real.PartitionNumber, l);
-        bool offlined = false;
-        if (!real.IsOffline && real.FileSystem is not null)
-        {
-            ctx.Storage.SetOffline(disk.Number, real.PartitionNumber, offline: true);
-            offlined = true;
-        }
-        try
-        {
-            ctx.Core.Wipe(disk.DevicePath, real.Offset, real.Size, mode, progress, ct);
-        }
-        finally
-        {
-            if (offlined) MovePartitionOperation.BringOnline(ctx, disk.Number, real.Offset);
-        }
+        ctx.Core.Wipe(disk.DevicePath, real.Offset, real.Size, mode, progress, ct); // core khóa volume khi ghi
         ctx.Log($"{display} đã được xóa sạch (RAW) — Format để dùng lại");
     }
 }

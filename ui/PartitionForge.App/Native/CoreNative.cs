@@ -89,7 +89,13 @@ internal static class CoreNative
     public static extern IntPtr pf_fat_limits([MarshalAs(UnmanagedType.LPUTF8Str)] string devicePath, ulong offset);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int pf_fat_resize([MarshalAs(UnmanagedType.LPUTF8Str)] string devicePath, ulong offset, ulong newLength);
+    public static extern int pf_fat_resize(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string devicePath,
+        ulong offset,
+        ulong newLength,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string journalPath,
+        ProgressCallback? callback,
+        IntPtr ctx);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr pf_read_journal([MarshalAs(UnmanagedType.LPUTF8Str)] string journalPath);

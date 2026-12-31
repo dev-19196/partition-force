@@ -4,7 +4,7 @@ namespace PartitionForge.Operations;
 
 /// <summary>
 /// Sao chép partition sang vùng trống (cùng disk hoặc disk khác) bằng Rust core.
-/// Nguồn được Offline trong lúc copy để dữ liệu nhất quán. Nguồn là ổ Windows đang chạy → chế độ PreOS.
+/// Core khóa volume nguồn trong lúc copy để dữ liệu nhất quán. Nguồn là ổ Windows đang chạy → chế độ PreOS.
 /// Thao tác thuộc disk ĐÍCH (bố cục ảo của disk đích có thêm partition mới).
 /// </summary>
 public sealed class CopyPartitionOperation(
@@ -68,23 +68,8 @@ public sealed class CopyPartitionOperation(
         Require(src.Size == _size, "Partition nguồn đã đổi kích thước so với lúc lên lịch.");
         Require(!src.IsBoot, "Không copy ổ Windows đang chạy (dữ liệu không nhất quán) — dùng chế độ PreOS.");
 
-        bool wasOnline = !src.IsOffline;
-        // ESP/System Reserved không cho Offline qua WMI và hầu như không bị ghi khi đang chạy → copy trực tiếp
-        if (wasOnline && !src.IsSystem)
-        {
-            ctx.Log($"Offline partition nguồn {src.PartitionNumber} để dữ liệu nhất quán");
-            ctx.Storage.SetOffline(source.Number, src.PartitionNumber, offline: true);
-        }
-        try
-        {
-            var r = ctx.Core.CopyPartition(source.DevicePath, _srcOffset, target.DevicePath, targetOffset, keepGuid, progress, ct);
-            ctx.Log($"Đã tạo bản sao ở slot {r.Slot} ({r.FileSystem ?? "FS không rõ"})");
-        }
-        finally
-        {
-            if (wasOnline && !src.IsSystem)
-                ctx.Storage.SetOffline(source.Number, src.PartitionNumber, offline: false);
-        }
+        var r = ctx.Core.CopyPartition(source.DevicePath, _srcOffset, target.DevicePath, targetOffset, keepGuid, progress, ct);
+        ctx.Log($"Đã tạo bản sao ở slot {r.Slot} ({r.FileSystem ?? "FS không rõ"})");
 
         // Bản sao có thể còn offline nếu chính sách SAN của Windows là OfflineShared → đưa online
         MovePartitionOperation.BringOnline(ctx, target.Number, targetOffset);

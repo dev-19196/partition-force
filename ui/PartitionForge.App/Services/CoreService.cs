@@ -21,6 +21,22 @@ public sealed class CoreService
     public DiskLayout ReadLayout(string devicePath) =>
         Deserialize<DiskLayout>(TakeString(CoreNative.pf_read_layout(devicePath)));
 
+    /// <summary>Bổ sung vị trí EBR cho disk MBR có logical. Không đọc được thì trả lại disk như cũ.</summary>
+    public DiskInfo WithEbrOffsets(DiskInfo disk)
+    {
+        if (!disk.Partitions.Any(p => p.IsExtended)) return disk;
+        try
+        {
+            var ebrs = ReadLayout(disk.DevicePath).Partitions.Where(p => p.EbrOffset is not null)
+                .ToDictionary(p => p.Offset, p => p.EbrOffset!.Value);
+            return disk with { EbrOffsets = ebrs };
+        }
+        catch (CoreException)
+        {
+            return disk;
+        }
+    }
+
     public void ValidateMove(string devicePath, uint slot, ulong newOffset) =>
         Check(CoreNative.pf_validate_move(devicePath, slot, newOffset));
 
@@ -82,13 +98,22 @@ public sealed class CoreService
         Check(rc);
     }
 
-    /// <summary>Giới hạn resize FAT32/exFAT (không dời dữ liệu). Ném CoreException nếu không phải FAT.</summary>
+    /// <summary>Giới hạn resize FAT32/exFAT. Ném CoreException nếu không phải FAT.</summary>
     public FatLimits GetFatLimits(string devicePath, ulong offset) =>
         Deserialize<FatLimits>(TakeString(CoreNative.pf_fat_limits(devicePath, offset)));
 
-    /// <summary>Đổi kích thước FAT32/exFAT (giữ điểm bắt đầu) — Windows không làm được.</summary>
-    public void FatResize(string devicePath, ulong offset, ulong newLength) =>
-        Check(CoreNative.pf_fat_resize(devicePath, offset, newLength));
+    /// <summary>
+    /// Đổi kích thước FAT32/exFAT (giữ điểm bắt đầu), dời dữ liệu nếu cần — Windows không làm được.
+    /// Lỗi mà <paramref name="journalPath"/> còn tồn tại → file system đang dở dang, phải <see cref="Resume"/>.
+    /// </summary>
+    public void FatResize(string devicePath, ulong offset, ulong newLength, string journalPath,
+        IProgress<double>? progress, CancellationToken ct = default)
+    {
+        CoreNative.ProgressCallback cb = MakeCallback(progress, ct);
+        int rc = CoreNative.pf_fat_resize(devicePath, offset, newLength, journalPath, cb, IntPtr.Zero);
+        GC.KeepAlive(cb);
+        Check(rc);
+    }
 
     public JournalInfo? ReadJournal(string journalPath)
     {

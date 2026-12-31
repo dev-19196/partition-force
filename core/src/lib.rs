@@ -10,9 +10,11 @@ pub mod converter;
 pub mod copier;
 pub mod device;
 pub mod ebr;
-pub mod fatresize;
 pub mod error;
+mod fatmove;
+pub mod fatresize;
 pub mod mover;
+pub mod pending;
 pub mod surface;
 pub mod table;
 #[cfg(windows)]
@@ -20,6 +22,8 @@ mod win;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_crash;
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -130,8 +134,7 @@ pub unsafe extern "C" fn pf_validate_move(device_path: *const c_char, slot: u32,
     guard_i32(|| {
         let path = from_c(device_path).map_err(error::Error::Invalid)?;
         let dev = device::open_device(path, false)?;
-        let layout = table::read_layout(dev.as_ref())?;
-        mover::validate_move(&layout, slot, new_offset).map(|_| ())
+        mover::validate_on_disk(dev.as_ref(), slot, new_offset)
     })
 }
 
@@ -160,7 +163,7 @@ pub unsafe extern "C" fn pf_move_partition(
     })
 }
 
-/// Đọc journal dở dang → JSON `Journal`, hoặc chuỗi "null" nếu không có. Null nếu lỗi.
+/// Đọc journal dở dang → JSON [`pending::Pending`], hoặc chuỗi "null" nếu không có. Null nếu lỗi.
 ///
 /// # Safety
 /// `journal_path` là chuỗi UTF-8 hợp lệ.
@@ -168,7 +171,7 @@ pub unsafe extern "C" fn pf_move_partition(
 pub unsafe extern "C" fn pf_read_journal(journal_path: *const c_char) -> *mut c_char {
     guard_str(|| {
         let jpath = from_c(journal_path)?;
-        let j = mover::load_journal(Path::new(jpath)).map_err(|e| e.to_string())?;
+        let j = pending::load(Path::new(jpath)).map_err(|e| e.to_string())?;
         serde_json::to_string(&j).map_err(|e| e.to_string())
     })
 }
@@ -181,11 +184,10 @@ pub unsafe extern "C" fn pf_read_journal(journal_path: *const c_char) -> *mut c_
 pub unsafe extern "C" fn pf_resume(journal_path: *const c_char, cb: ProgressCallback, ctx: *mut c_void) -> i32 {
     guard_i32(|| {
         let jpath = Path::new(from_c(journal_path).map_err(error::Error::Invalid)?);
-        let j = mover::load_journal(jpath)?
-            .ok_or_else(|| error::Error::Invalid("không có journal".into()))?;
-        let dev = device::open_device(&j.device_path, true)?;
+        let j = pending::load(jpath)?.ok_or_else(|| error::Error::Invalid("không có journal".into()))?;
+        let dev = device::open_device(j.device_path(), true)?;
         let mut progress = make_progress(cb, ctx);
-        mover::resume(dev.as_ref(), jpath, &mut progress)
+        pending::resume(dev.as_ref(), jpath, &mut progress)
     })
 }
 
@@ -372,15 +374,25 @@ pub unsafe extern "C" fn pf_fat_limits(device_path: *const c_char, offset: u64) 
     })
 }
 
-/// Đổi kích thước partition FAT32/exFAT tại `offset` (giữ điểm bắt đầu). 0 = OK.
+/// Đổi kích thước partition FAT32/exFAT tại `offset` (giữ điểm bắt đầu), dời dữ liệu nếu cần. 0 = OK.
+/// Journal chỉ được dùng khi phải dời dữ liệu; còn journal sau khi hàm lỗi → `pf_resume`.
 ///
 /// # Safety
-/// `device_path` là chuỗi UTF-8 hợp lệ.
+/// Các chuỗi là UTF-8 hợp lệ; `ctx` được truyền nguyên vẹn cho callback.
 #[no_mangle]
-pub unsafe extern "C" fn pf_fat_resize(device_path: *const c_char, offset: u64, new_length: u64) -> i32 {
+pub unsafe extern "C" fn pf_fat_resize(
+    device_path: *const c_char,
+    offset: u64,
+    new_length: u64,
+    journal_path: *const c_char,
+    cb: ProgressCallback,
+    ctx: *mut c_void,
+) -> i32 {
     guard_i32(|| {
         let path = from_c(device_path).map_err(error::Error::Invalid)?;
+        let jpath = from_c(journal_path).map_err(error::Error::Invalid)?;
         let dev = device::open_device(path, true)?;
-        fatresize::resize(dev.as_ref(), offset, new_length).map(|_| ())
+        let mut progress = make_progress(cb, ctx);
+        fatresize::resize_journaled(dev.as_ref(), path, offset, new_length, Path::new(jpath), &mut progress).map(|_| ())
     })
 }

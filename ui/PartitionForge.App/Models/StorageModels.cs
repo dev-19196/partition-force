@@ -72,6 +72,9 @@ public sealed record DiskInfo(
     IReadOnlyList<PartitionInfo> Partitions,
     string? DiskId)
 {
+    /// <summary>Partition logical (theo offset) → vị trí EBR của nó. WMI không có thông tin này, core đọc từ disk.</summary>
+    public IReadOnlyDictionary<ulong, ulong> EbrOffsets { get; init; } = new Dictionary<ulong, ulong>();
+
     public string DevicePath => $@"\\.\PhysicalDrive{Number}";
 
     /// <summary>Disk chứa Windows đang chạy. Partition không phải boot/system vẫn ghi sector được (sau khi Offline);
