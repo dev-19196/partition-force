@@ -1,0 +1,35 @@
+PartitionForge {VERSION} - trình quản lý phân vùng cho Windows 10/11 (64-bit)
+
+CÁCH CHẠY
+  1. Giải nén toàn bộ file zip ra một thư mục. Đừng chạy thẳng trong file zip.
+  2. Mở PartitionForge.exe. App cần quyền Administrator nên Windows sẽ hỏi, chọn Yes.
+  Không cần cài thêm gì.
+
+  Nếu Windows hiện "Windows protected your PC": app chưa có chữ ký số nên Windows chưa nhận ra.
+  Bấm More info rồi Run anyway nếu bạn tải đúng từ trang phát hành của project.
+
+TRƯỚC KHI DÙNG
+  - Sao lưu dữ liệu quan trọng. Phần mềm này ghi trực tiếp lên ổ cứng.
+  - Laptop phải cắm sạc khi đang áp dụng thay đổi.
+  - Mỗi thao tác chỉ được xếp vào hàng đợi. Ổ cứng chưa thay đổi gì cho tới khi bạn bấm Áp dụng.
+  - Việc dời ổ Windows mới được thử trong máy ảo, chưa thử trên máy thật.
+
+DỜI HOẶC MỞ RỘNG Ổ C: SANG TRÁI
+  Việc này phải chạy ngoài Windows, nên cần chuẩn bị WinPE một lần:
+  1. Cài Windows ADK và "Windows PE add-on for the ADK", cùng phiên bản:
+     https://learn.microsoft.com/windows-hardware/get-started/adk-install
+  2. Bấm chuột phải vào scripts\winpe\build-winpe.cmd, chọn Run as administrator. Có thể mất hơn 15 phút.
+  3. Quay lại app và bấm Áp dụng. Máy sẽ khởi động lại, tự làm rồi tự về Windows.
+
+  Nếu mất điện giữa chừng: bật máy lại và để yên, máy tự chạy tiếp. KHÔNG chọn Windows ở menu khởi động.
+  Nên có USB cứu hộ. Mở Command Prompt bằng quyền Administrator trong thư mục này rồi chạy:
+     scripts\winpe\build-winpe.cmd -UsbDrive E:
+  (thay E: bằng ký tự ổ USB, định dạng FAT32)
+
+CÁC FILE TRONG THƯ MỤC
+  PartitionForge.exe    app
+  *.dll                 thư viện của app, phải nằm cùng thư mục
+  pforge.exe            công cụ dòng lệnh, được chép vào WinPE
+  scripts\winpe         script dựng WinPE
+
+Mã nguồn và báo lỗi: https://github.com/dev-19196/partition-force

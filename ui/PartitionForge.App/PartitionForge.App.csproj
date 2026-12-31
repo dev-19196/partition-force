@@ -10,6 +10,9 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RootNamespace>PartitionForge</RootNamespace>
     <AssemblyName>PartitionForge</AssemblyName>
+    <!-- Tag phát hành phải là v<Version> -->
+    <Version>0.1.0</Version>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- Đường dẫn Rust core -->
     <RustCoreDir>$(MSBuildProjectDirectory)\..\..\core</RustCoreDir>
     <RustCoreDll>$(RustCoreDir)\target\release\pforge_core.dll</RustCoreDll>
@@ -28,6 +31,11 @@
   <Target Name="CopyRustCore" AfterTargets="Build">
     <Error Condition="!Exists('$(RustCoreDll)')" Text="Không thấy $(RustCoreDll). Chạy 'cargo build --release' trong thư mục core." />
     <Copy SourceFiles="$(RustCoreDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- dotnet publish không tự lấy dll này vì nó không phải project .NET -->
+  <Target Name="PublishRustCore" AfterTargets="Publish">
+    <Copy SourceFiles="$(RustCoreDll)" DestinationFolder="$(PublishDir)" />
   </Target>
 
 </Project>

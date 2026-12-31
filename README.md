@@ -2,6 +2,14 @@
 
 Trình quản lý phân vùng cho Windows: UI **WPF (.NET 8)** + lõi **Rust** (`pforge_core.dll`).
 
+## Tải về
+
+Lấy `PartitionForge-<phiên bản>-win-x64.zip` ở [trang Releases](https://github.com/dev-19196/partition-force/releases),
+giải nén rồi mở `PartitionForge.exe`. Chạy trên Windows 10/11 64-bit, không cần cài .NET hay Rust.
+App chưa có chữ ký số nên SmartScreen có thể cảnh báo ở lần chạy đầu. Hướng dẫn thêm nằm trong `HUONG-DAN.txt`.
+
+## Mã nguồn
+
 ```
 PartitionForge/
 ├─ core/                     Rust: bảng MBR/GPT, move partition mức sector + journal, C ABI
@@ -46,6 +54,7 @@ Yêu cầu: .NET SDK 8 trở lên kèm .NET 8 Desktop Runtime, Windows 10/11 x64
 .\run.cmd -Test         # test lõi Rust trên disk image giả
 .\run.cmd -BuildOnly    # chỉ build
 .\run.cmd -SetupRust    # máy chưa có Rust dùng được: cài bộ riêng vào .toolchain\ (~1,7 GB)
+.\run.cmd -Release      # test, build, đóng gói bản cho người dùng vào dist\
 ```
 
 `run.cmd` dùng Rust của máy nếu build được: toolchain GNU, hoặc MSVC kèm "Desktop development with C++".
@@ -58,6 +67,15 @@ dotnet build PartitionForge.sln -c Release   # tự chạy cargo build --release
 ```
 
 App yêu cầu quyền Administrator (manifest).
+
+## Phát hành bản mới
+
+1. Sửa `<Version>` trong `ui/PartitionForge.App/PartitionForge.App.csproj`, commit rồi push.
+2. Đẩy tag cùng số phiên bản: `git tag v0.1.0` rồi `git push origin v0.1.0`.
+
+GitHub Actions (`.github/workflows/release.yml`) chạy test, build và đăng file zip kèm SHA-256 lên trang Releases.
+Muốn build thử mà không đăng: Actions → release → Run workflow, file nằm trong mục Artifacts.
+Không dùng Actions thì chạy `.\run.cmd -Release` rồi tự tải file trong `dist\` lên một release mới.
 
 ## Giao diện
 
@@ -119,7 +137,7 @@ trước bảng FAT đủ rộng (thường gặp khi Windows format FAT32) thì
 ## Chế độ PreOS (ổ C:)
 
 1. Cài Windows ADK + WinPE add-on, build core: `cargo build --release` (CRT tĩnh, chạy được trong WinPE).
-2. PowerShell (Admin): `scripts\winpe\build-winpe.ps1 [-UsbDrive E:]` → `C:\PartitionForge\pe\boot.wim`.
+2. Quyền Administrator: `scripts\winpe\build-winpe.cmd [-UsbDrive E:]` → `C:\PartitionForge\pe\boot.wim`.
 3. Trong app, thêm thao tác di chuyển/mở rộng-trái C: → Áp dụng → app:
    - chặn nếu có volume BitLocker trên disk liên quan;
    - chọn volume **không bị thao tác chạm tới** để chứa WinPE (vd D:), copy boot.wim sang;

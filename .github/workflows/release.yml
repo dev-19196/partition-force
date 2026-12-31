@@ -1,0 +1,43 @@
+# Đẩy tag v<phiên bản> (vd v0.1.0) → GitHub tự test, build và đăng file tải về ở trang Releases.
+# Chạy tay (Actions → release → Run workflow) thì chỉ build thử, file nằm trong mục Artifacts.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Test, build và đóng gói
+        shell: powershell
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          .\scripts\release.ps1 -SetupRust -Tag $env:TAG
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PartitionForge-win-x64
+          path: dist/*.zip*
+
+      - name: Đăng lên trang Releases
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/*.zip dist/*.zip.sha256 --title "PartitionForge $TAG" --generate-notes --verify-tag

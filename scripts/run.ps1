@@ -14,11 +14,13 @@
   .\run.cmd -Test         # chạy test lõi Rust trên disk image giả (không đụng disk thật)
   .\run.cmd -BuildOnly    # chỉ build
   .\run.cmd -SetupRust    # cài bộ Rust riêng, sau đó build và mở app
+  .\run.cmd -Release      # test, build rồi đóng gói bản cho người dùng tải vào dist\
 #>
 param(
     [switch] $Test,
     [switch] $BuildOnly,
     [switch] $SetupRust,
+    [switch] $Release,
     [string] $ToolchainDir
 )
 
@@ -108,6 +110,11 @@ function Assert-DotNet {
     if (-not ((Get-NativeOutput 'dotnet' @('--list-runtimes')) -match '^Microsoft\.WindowsDesktop\.App 8\.')) {
         throw 'Cần .NET 8 Desktop Runtime: https://dotnet.microsoft.com/download/dotnet/8.0'
     }
+}
+
+if ($Release) {
+    & (Join-Path $PSScriptRoot 'release.ps1') -SetupRust:$SetupRust
+    exit $LASTEXITCODE
 }
 
 try {

@@ -9,13 +9,17 @@
   WinPE được thêm: WMI, NetFx, Scripting, PowerShell, StorageWMI (cmdlet Get-Partition, Resize-Partition…),
   cùng pforge.exe và run-plan.ps1. startnet.cmd tự chạy run-plan.ps1.
 
+  Bấm chuột phải vào build-winpe.cmd → Run as administrator cũng được (không vướng chính sách chặn file .ps1).
+
 .EXAMPLE
   .\build-winpe.ps1
   .\build-winpe.ps1 -UsbDrive E:
   .\build-winpe.ps1 -Pforge ..\..\core\target\release\pforge.exe -Out C:\PartitionForge\pe
 #>
 param(
-    [string] $Pforge = (Join-Path $PSScriptRoot '..\..\core\target\release\pforge.exe'),
+    # Mặc định: pforge.exe ở thư mục gốc của bản tải về, hoặc bản vừa build từ mã nguồn
+    [string] $Pforge = ('..\..\pforge.exe', '..\..\core\target\release\pforge.exe' |
+            ForEach-Object { Join-Path $PSScriptRoot $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1),
     [string] $Out = (Join-Path $env:SystemDrive 'PartitionForge\pe'),
     [string] $Adk,
     # Tùy chọn: ghi thêm WinPE ra USB (FAT32) làm đĩa cứu hộ, vd -UsbDrive E:
@@ -42,6 +46,7 @@ $srcSdi = Join-Path $peRoot 'Media\Boot\boot.sdi'
 foreach ($f in $srcWim, $srcSdi, $ocs) {
     if (-not (Test-Path $f)) { throw "Không thấy $f — cài Windows ADK + WinPE add-on trước." }
 }
+if (-not $Pforge) { throw 'Không thấy pforge.exe. Bản tải về phải được giải nén đủ; từ mã nguồn thì chạy run.cmd -BuildOnly trước.' }
 $Pforge = (Resolve-Path $Pforge).Path
 $runPlan = Join-Path $PSScriptRoot 'run-plan.ps1'
 

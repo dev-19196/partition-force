@@ -875,10 +875,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             MessageBox.Show(
                 "Hàng đợi có thao tác trên ổ Windows, cần chạy ngoài Windows (WinPE) nhưng chưa có WinPE.\n\n" +
-                "1. Cài Windows ADK + WinPE add-on.\n" +
-                "2. Chạy PowerShell (Admin): scripts\\winpe\\build-winpe.ps1\n" +
+                "1. Cài Windows ADK và WinPE add-on (tải từ Microsoft, cùng phiên bản).\n" +
+                "2. Bấm chuột phải vào scripts\\winpe\\build-winpe.cmd → Run as administrator.\n" +
                 $"   → tạo {_preOs.BuiltPeDir}\\boot.wim và boot.sdi\n" +
-                "3. Nên tạo thêm USB cứu hộ: build-winpe.ps1 -UsbDrive E:",
+                "3. Nên tạo thêm USB cứu hộ: build-winpe.cmd -UsbDrive E:",
                 "Chưa có WinPE", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }

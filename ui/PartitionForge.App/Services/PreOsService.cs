@@ -73,7 +73,7 @@ public sealed partial class PreOsService
     public PreOsPlan Prepare(IReadOnlyList<PlanStep> steps, char wimVolume, bool shutdownAtEnd)
     {
         if (!IsWinPeBuilt)
-            throw new InvalidOperationException($"Chưa có WinPE trong {BuiltPeDir}. Chạy scripts\\winpe\\build-winpe.ps1 trước.");
+            throw new InvalidOperationException($"Chưa có WinPE trong {BuiltPeDir}. Chạy scripts\\winpe\\build-winpe.cmd trước.");
         if (File.Exists(PlanPath))
             throw new InvalidOperationException("Đã có một plan PreOS đang chờ. Hủy nó trước.");
 
